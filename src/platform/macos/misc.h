@@ -85,6 +85,12 @@ namespace platf {
   bool acquire_instance_lock(std::chrono::milliseconds timeout);
 
   /**
+   * @brief Record an intentional clean shutdown (or in-place restart) in the instance lock file
+   *        so a standby launchd supervisor only takes over after unexpected exits/crashes.
+   */
+  void mark_clean_shutdown();
+
+  /**
    * @brief Turn the displays on if they're asleep, as a keypress would, and wait for one to come on.
    * @details A client can connect while the Mac sleeps. Its network traffic only brings the Mac into
    *          a "dark wake" with every display off, where captures get no frames. Returns right

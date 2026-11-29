@@ -10,6 +10,7 @@
 
 // standard includes
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <csignal>
 #include <cstdlib>
@@ -46,6 +47,7 @@
 #include <Security/Security.h>
 #include <ServiceManagement/ServiceManagement.h>
 #include <spawn.h>
+#include <sys/event.h>
 #include <sys/file.h>
 #include <sys/qos.h>
 #include <sys/statvfs.h>
@@ -1616,8 +1618,57 @@ namespace platf {
   }
 
   namespace {
+    std::atomic<int> g_instance_lock_fd {-1};
+    std::atomic<bool> g_restart_requested {false};
+
     fs::path instance_lock_path() {
       return appdata() / "vibepollo.lock";
+    }
+
+    struct lock_record_t {
+      pid_t pid = 0;
+      std::string role;
+    };
+
+    lock_record_t parse_lock_record(std::string_view text) {
+      lock_record_t out {};
+      const auto first_non_ws = text.find_first_not_of(" \t\r\n");
+      if (first_non_ws == std::string_view::npos) {
+        return out;
+      }
+      text.remove_prefix(first_non_ws);
+      char *end_ptr = nullptr;
+      const long parsed = std::strtol(std::string {text}.c_str(), &end_ptr, 10);
+      if (parsed > 0) {
+        out.pid = static_cast<pid_t>(parsed);
+      }
+      const auto space = text.find_first_of(" \t");
+      if (space != std::string_view::npos) {
+        auto rest = text.substr(space);
+        const auto role_start = rest.find_first_not_of(" \t");
+        if (role_start != std::string_view::npos) {
+          rest.remove_prefix(role_start);
+          const auto role_end = rest.find_first_of(" \t\r\n");
+          out.role = std::string {role_end == std::string_view::npos ? rest : rest.substr(0, role_end)};
+        }
+      }
+      return out;
+    }
+
+    lock_record_t read_lock_record_fd(int fd) {
+      char buf[64] = {};
+      const ssize_t n = pread(fd, buf, sizeof(buf) - 1, 0);
+      if (n <= 0) {
+        return {};
+      }
+      return parse_lock_record(std::string_view {buf, static_cast<std::size_t>(n)});
+    }
+
+    void write_lock_record_fd(int fd, std::string_view role) {
+      const auto record = std::to_string(getpid()) + " " + std::string {role} + "\n";
+      if (ftruncate(fd, 0) != 0 || pwrite(fd, record.data(), record.size(), 0) < 0) {
+        BOOST_LOG(warning) << "Couldn't record this process in "sv << instance_lock_path();
+      }
     }
 
     // Whether another process holds the instance lock.
@@ -1631,13 +1682,155 @@ namespace platf {
       }
       const bool held = flock(fd, LOCK_EX | LOCK_NB) != 0;
       if (held && out_held_by_agent != nullptr) {
-        char buf[32] = {};
-        if (pread(fd, buf, sizeof(buf) - 1, 0) > 0) {
-          *out_held_by_agent = std::string_view {buf}.find("agent") != std::string_view::npos;
-        }
+        const auto rec = read_lock_record_fd(fd);
+        *out_held_by_agent = rec.role == "agent";
       }
       close(fd);
       return held;
+    }
+
+    void kickstart_loginscreen_agent_async() {
+      const std::string service = "gui/" + std::to_string(geteuid()) + "/" + std::string {loginscreen_label};
+      std::thread([service]() {
+        posix_spawn_file_actions_t actions;
+        posix_spawn_file_actions_init(&actions);
+        posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
+        posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, "/dev/null", O_WRONLY, 0);
+        posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
+
+        char arg0[] = "/bin/launchctl";
+        char arg1[] = "kickstart";
+        std::vector<char> arg2(service.begin(), service.end());
+        arg2.push_back('\0');
+        char *argv[] = {arg0, arg1, arg2.data(), nullptr};
+
+        pid_t pid = -1;
+        const int rc = posix_spawn(&pid, "/bin/launchctl", &actions, nullptr, argv, *_NSGetEnviron());
+        posix_spawn_file_actions_destroy(&actions);
+        if (rc == 0 && pid > 0) {
+          int status = 0;
+          while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+        }
+      }).detach();
+    }
+
+    /**
+     * @brief Keeps a launchd-managed Aqua agent alive in low-overhead standby while an
+     *        unmanaged `.app` copy holds `vibepollo.lock`.
+     * @return `true` if this agent should exit cleanly (user quit or termination signal);
+     *         `false` if the active copy exited unexpectedly and this agent took over the lock.
+     */
+    bool supervise_active_instance_until_exit() {
+      std::error_code ec;
+      fs::create_directories(appdata(), ec);
+      const auto path = instance_lock_path();
+
+      const int kq = kqueue();
+      if (kq < 0) {
+        BOOST_LOG(warning) << "Couldn't create kqueue for launchd standby supervision: "sv << strerror(errno);
+        return true;
+      }
+
+      sigset_t block_mask;
+      sigset_t old_mask;
+      sigemptyset(&block_mask);
+      sigaddset(&block_mask, SIGTERM);
+      sigaddset(&block_mask, SIGINT);
+      pthread_sigmask(SIG_BLOCK, &block_mask, &old_mask);
+
+      struct kevent sig_events[2] {};
+      EV_SET(&sig_events[0], SIGTERM, EVFILT_SIGNAL, EV_ADD | EV_ENABLE, 0, 0, nullptr);
+      EV_SET(&sig_events[1], SIGINT, EVFILT_SIGNAL, EV_ADD | EV_ENABLE, 0, 0, nullptr);
+      kevent(kq, sig_events, 2, nullptr, 0, nullptr);
+
+      auto cleanup = [&]() {
+        close(kq);
+        pthread_sigmask(SIG_SETMASK, &old_mask, nullptr);
+      };
+
+      BOOST_LOG(info) << "Another Vibepollo instance is already running; entering launchd standby supervision for automatic crash recovery"sv;
+
+      while (true) {
+        int fd = open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+        if (fd < 0) {
+          BOOST_LOG(warning) << "Standby supervisor couldn't open "sv << path << ": "sv << strerror(errno);
+          cleanup();
+          return true;
+        }
+
+        if (flock(fd, LOCK_EX | LOCK_NB) == 0) {
+          const auto prev = read_lock_record_fd(fd);
+          if (prev.role == "quit") {
+            BOOST_LOG(info) << "Supervised Vibepollo instance (pid="sv << prev.pid << ") exited cleanly; standby supervisor exiting"sv;
+            close(fd);
+            cleanup();
+            return true;
+          }
+          if (prev.role == "restart") {
+            // In-place `execv` briefly drops O_CLOEXEC flock before re-acquiring it.
+            close(fd);
+            bool reacquired = false;
+            for (int attempt = 0; attempt < 20; ++attempt) {
+              std::this_thread::sleep_for(100ms);
+              if (instance_lock_held_elsewhere()) {
+                reacquired = true;
+                break;
+              }
+            }
+            if (reacquired) {
+              continue;
+            }
+            // Restart failed to come back; fall through to re-acquire and take over.
+            fd = open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+            if (fd < 0 || flock(fd, LOCK_EX | LOCK_NB) != 0) {
+              if (fd >= 0) {
+                close(fd);
+              }
+              continue;
+            }
+          }
+
+          BOOST_LOG(warning)
+            << "Supervised Vibepollo instance (pid="sv << prev.pid << ", role="sv
+            << (prev.role.empty() ? "unknown"sv : std::string_view {prev.role})
+            << ") exited unexpectedly; taking over under launchd supervision"sv;
+          write_lock_record_fd(fd, "agent");
+          g_instance_lock_fd.store(fd, std::memory_order_release);
+          cleanup();
+          return false;
+        }
+
+        const auto holder = read_lock_record_fd(fd);
+        close(fd);
+
+        bool watching_pid = false;
+        if (holder.pid > 1 && holder.pid != getpid()) {
+          struct kevent proc_ev {};
+          EV_SET(&proc_ev, static_cast<uintptr_t>(holder.pid), EVFILT_PROC, EV_ADD | EV_ENABLE | EV_ONESHOT, NOTE_EXIT, 0, nullptr);
+          if (kevent(kq, &proc_ev, 1, nullptr, 0, nullptr) == 0) {
+            watching_pid = true;
+          } else if (errno == ESRCH) {
+            // Holder already exited between lock probe and EVFILT_PROC registration.
+            continue;
+          }
+        }
+
+        // Wait with zero busy-polling while EVFILT_PROC watches the active PID;
+        // use a short fallback timeout only if PID watch couldn't be attached.
+        struct timespec wait_ts {};
+        wait_ts.tv_sec = watching_pid ? 30 : 1;
+        wait_ts.tv_nsec = 0;
+
+        struct kevent triggered[4] {};
+        const int n = kevent(kq, nullptr, 0, triggered, 4, &wait_ts);
+        for (int i = 0; i < n; ++i) {
+          if (triggered[i].filter == EVFILT_SIGNAL) {
+            BOOST_LOG(info) << "Standby supervisor received signal "sv << triggered[i].ident << "; exiting cleanly"sv;
+            cleanup();
+            return true;
+          }
+        }
+      }
     }
 
     // Migrate existing installs from the legacy SMAppService LaunchAgent (which macOS delays by
@@ -1681,9 +1874,11 @@ namespace platf {
 
     const bool lock_held = instance_lock_held_elsewhere();
     if (lock_held) {
-      // Never kill an already-running Vibepollo instance (e.g. the main app launched at login
-      // by `SMAppService.mainAppService` when `/Library/LaunchAgents/...loginscreen` wakes up 60s
-      // later out of `on-demand-only mode`). Exit 0 cleanly (`SuccessfulExit = false`).
+      if (is_login_agent()) {
+        // Stay alive in low-overhead standby so if the running `.app` copy crashes,
+        // launchd supervision immediately takes over instead of leaving remote access dead.
+        return supervise_active_instance_until_exit();
+      }
       BOOST_LOG(info) << "Another Vibepollo instance is already running; exiting cleanly"sv;
       return true;
     }
@@ -1692,6 +1887,11 @@ namespace platf {
   }
 
   bool acquire_instance_lock(std::chrono::milliseconds timeout) {
+    if (const int existing_fd = g_instance_lock_fd.load(std::memory_order_acquire); existing_fd >= 0) {
+      write_lock_record_fd(existing_fd, is_login_agent() ? "agent" : "app");
+      return true;
+    }
+
     std::error_code ec;
     fs::create_directories(appdata(), ec);
     auto path = instance_lock_path();
@@ -1716,11 +1916,24 @@ namespace platf {
       }
     }
 
-    auto record = std::to_string(getpid()) + (is_login_agent() ? " agent\n" : " app\n");
-    if (ftruncate(fd, 0) != 0 || pwrite(fd, record.data(), record.size(), 0) < 0) {
-      BOOST_LOG(warning) << "Couldn't record this process in "sv << path;
+    g_instance_lock_fd.store(fd, std::memory_order_release);
+    write_lock_record_fd(fd, is_login_agent() ? "agent" : "app");
+
+    // If an unmanaged `.app` instance acquired the lock while the system LaunchAgent is installed,
+    // wake the LaunchAgent so it stands by as a crash-recovery supervisor.
+    if (!is_login_agent() && !is_loginwindow_session() && loginscreen_agent_enabled()) {
+      kickstart_loginscreen_agent_async();
     }
     return true;
+  }
+
+  void mark_clean_shutdown() {
+    const int fd = g_instance_lock_fd.load(std::memory_order_acquire);
+    if (fd < 0) {
+      return;
+    }
+    const bool restarting = g_restart_requested.load(std::memory_order_acquire);
+    write_lock_record_fd(fd, restarting ? "restart" : "quit");
   }
 
   namespace {
@@ -2191,27 +2404,55 @@ namespace platf {
     } else {
       uint32_t size = sizeof(executable);
       if (_NSGetExecutablePath(executable, &size) < 0) {
-        BOOST_LOG(fatal) << "NSGetExecutablePath() failed: "sv << errno;
+        BOOST_LOG(fatal) << "NSGetExecutablePath() failed (required buffer size: "sv << size << ')';
         return;
       }
     }
 
-    // ASIO doesn't use O_CLOEXEC, so we have to close all fds ourselves
-    int openmax = (int) sysconf(_SC_OPEN_MAX);
-    for (int fd = STDERR_FILENO + 1; fd < openmax; fd++) {
-      close(fd);
-    }
-
-    // Re-exec ourselves with the same arguments
-    if (execv(executable, lifetime::get_argv()) < 0) {
-      BOOST_LOG(fatal) << "execv() failed: "sv << errno;
+    // Use POSIX_SPAWN_SETEXEC | POSIX_SPAWN_CLOEXEC_DEFAULT instead of closing every fd in
+    // user space before execv(). System frameworks (SQLite, CoreAudio, libdispatch, XPC) keep
+    // guarded fds open at atexit() time, and calling close() on them crashes with EXC_GUARD /
+    // GUARD_TYPE_FD. Letting the kernel close non-inherited fds during exec avoids touching
+    // guarded fds while still closing ASIO sockets and other non-O_CLOEXEC descriptors.
+    posix_spawnattr_t attr;
+    if (const int rc = posix_spawnattr_init(&attr); rc != 0) {
+      BOOST_LOG(fatal) << "posix_spawnattr_init() failed: "sv << rc << " ("sv << strerror(rc) << ')';
       return;
     }
+    if (const int rc = posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETEXEC | POSIX_SPAWN_CLOEXEC_DEFAULT); rc != 0) {
+      BOOST_LOG(fatal) << "posix_spawnattr_setflags() failed: "sv << rc << " ("sv << strerror(rc) << ')';
+      posix_spawnattr_destroy(&attr);
+      return;
+    }
+
+    posix_spawn_file_actions_t actions;
+    if (const int rc = posix_spawn_file_actions_init(&actions); rc != 0) {
+      BOOST_LOG(fatal) << "posix_spawn_file_actions_init() failed: "sv << rc << " ("sv << strerror(rc) << ')';
+      posix_spawnattr_destroy(&attr);
+      return;
+    }
+
+    for (const int fd : {STDIN_FILENO, STDOUT_FILENO, STDERR_FILENO}) {
+      if (fcntl(fd, F_GETFD) != -1) {
+        if (const int rc = posix_spawn_file_actions_addinherit_np(&actions, fd); rc != 0) {
+          BOOST_LOG(warning) << "posix_spawn_file_actions_addinherit_np("sv << fd << ") failed: "sv << rc;
+        }
+      }
+    }
+
+    // Re-exec ourselves in place with the same arguments and environment
+    pid_t pid = 0;
+    const int rc = posix_spawn(&pid, executable, &actions, &attr, lifetime::get_argv(), *_NSGetEnviron());
+    BOOST_LOG(fatal) << "posix_spawn(POSIX_SPAWN_SETEXEC) failed: "sv << rc << " ("sv << strerror(rc) << ')';
+    posix_spawn_file_actions_destroy(&actions);
+    posix_spawnattr_destroy(&attr);
   }
 
   void restart() {
     // Gracefully clean up and restart ourselves instead of exiting
-    atexit(restart_on_exit);
+    if (!g_restart_requested.exchange(true, std::memory_order_acq_rel)) {
+      atexit(restart_on_exit);
+    }
     lifetime::exit_sunshine(0, true);
   }
 

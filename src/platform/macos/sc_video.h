@@ -48,6 +48,9 @@ bool macos_sc_sample_screen_rect(CMSampleBufferRef sample_buffer, double *x, dou
 /// Why ScreenCaptureKit last stopped a capture by itself, such as its display going away; nil if it hasn't.
 @property (atomic, copy) NSString *stopReason;
 
+/// Set when SCStream initialization timed out or was skipped because CoreAudio (coreaudiod) is unresponsive.
+@property (atomic, assign) BOOL coreAudioBlocked;
+
 - (id)initWithDisplay:(CGDirectDisplayID)displayID frameRate:(int)frameRate;
 - (dispatch_semaphore_t)capture:(FrameCallbackBlock)frameCallback;
 
