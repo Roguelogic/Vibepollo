@@ -2757,30 +2757,27 @@ namespace stream {
           ++fec_blocks_needed;
         }
       } else {
-        // The max number of data shards per block is found by solving this system of equations for D:
-        // D = 255 - P
-        // P = D * F
-        // which results in the solution:
-        // D = 255 / (1 + F)
-        // multiplied by 100 since F is the percentage as an integer:
-        // D = (255 * 100) / (100 + F)
-        auto max_data_shards_per_fec_block = (DATA_SHARDS_MAX * 100) / (100 + fecPercentage);
+        const auto requested_fec_percentage = fecPercentage;
+        const auto plan = pacing::plan_fec_frame(
+          payload.size(),
+          blocksize,
+          requested_fec_percentage,
+          min_parity_shards,
+          MAX_FEC_BLOCKS,
+          DATA_SHARDS_MAX
+        );
+        fec_blocks_needed = plan.blocks;
+        fecPercentage = plan.effective_fec_percentage;
+        const auto aligned_size = plan.aligned_block_bytes;
 
-        // Compute the number of FEC blocks needed for this frame using the block size and max shards
-        auto max_data_per_fec_block = max_data_shards_per_fec_block * blocksize;
-        fec_blocks_needed = (payload.size() + (max_data_per_fec_block - 1)) / max_data_per_fec_block;
-
-        // If the number of FEC blocks needed exceeds the protocol limit, turn off FEC for this frame.
-        // For normal FEC percentages, this should only happen for enormous frames (over 800 packets at 20%).
-        if (fec_blocks_needed > MAX_FEC_BLOCKS) {
-          BOOST_LOG(warning) << "Skipping FEC for abnormally large encoded frame (needed "sv << fec_blocks_needed << " FEC blocks)"sv;
-          fecPercentage = 0;
-          fec_blocks_needed = MAX_FEC_BLOCKS;
+        if (plan.fec_clamped) {
+          BOOST_LOG(info) << "Clamping FEC from "sv << requested_fec_percentage << "% to "sv << fecPercentage
+                          << "% for large encoded frame ("sv << total_shards << " shards; would need "sv
+                          << plan.uncapped_blocks_needed << " FEC blocks)"sv;
+        } else if (plan.fec_skipped) {
+          BOOST_LOG(warning) << "Skipping FEC for abnormally large encoded frame ("sv << total_shards
+                             << " shards; needed "sv << plan.uncapped_blocks_needed << " FEC blocks)"sv;
         }
-
-        // Align individual FEC blocks to blocksize
-        auto unaligned_size = payload.size() / fec_blocks_needed;
-        auto aligned_size = ((unaligned_size + (blocksize - 1)) / blocksize) * blocksize;
 
         // If we exceed the 10-bit FEC packet index (which means our frame exceeded 4096 packets),
         // the frame will be unrecoverable. Log an error for this case.

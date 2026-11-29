@@ -20,6 +20,99 @@ namespace stream::pacing {
     return data_packets + parity_packets;
   }
 
+  /// Plan for splitting a non-PyroWave video frame across Moonlight's Reed-Solomon FEC blocks.
+  /// Moonlight's wire header allows at most 4 FEC blocks (`MAX_FEC_BLOCKS`) and GF(2^8)
+  /// Reed-Solomon allows at most 255 total shards (`data + parity`) per block.
+  ///
+  /// When a frame exceeds `max_fec_blocks` at `requested_fec_percentage` (e.g. >848 data
+  /// shards at 20% FEC), gracefully clamp `effective_fec_percentage` to the highest positive
+  /// integer percentage where every block still satisfies `data + parity <= max_total_shards_per_block`
+  /// (including `min_parity_shards`), rather than dropping immediately to 0% parity.
+  struct fec_frame_plan_t {
+    std::size_t blocks = 1;
+    std::size_t aligned_block_bytes = 0;
+    int effective_fec_percentage = 0;
+    std::size_t uncapped_blocks_needed = 1;
+    bool fec_clamped = false;
+    bool fec_skipped = false;
+  };
+
+  inline fec_frame_plan_t plan_fec_frame(
+    std::size_t payload_bytes,
+    std::size_t blocksize,
+    int requested_fec_percentage,
+    std::size_t min_parity_shards,
+    std::size_t max_fec_blocks = 4,
+    std::size_t max_total_shards_per_block = 255
+  ) {
+    fec_frame_plan_t plan {};
+    const int fec = std::max(requested_fec_percentage, 0);
+    if (blocksize == 0 || max_fec_blocks == 0 || max_total_shards_per_block == 0) {
+      plan.blocks = 1;
+      plan.aligned_block_bytes = payload_bytes;
+      plan.effective_fec_percentage = 0;
+      plan.uncapped_blocks_needed = 1;
+      plan.fec_skipped = (fec > 0);
+      return plan;
+    }
+
+    // The max number of data shards per block solves:
+    //   D = max_total_shards_per_block - P, P = D * F / 100
+    // => D = (max_total_shards_per_block * 100) / (100 + F)
+    const auto max_data_shards_per_block = std::max<std::size_t>(
+      1,
+      (max_total_shards_per_block * 100) / (100 + std::size_t(fec))
+    );
+    const auto max_data_per_block = max_data_shards_per_block * blocksize;
+    const auto uncapped_blocks = std::max<std::size_t>(
+      1,
+      (payload_bytes + (max_data_per_block - 1)) / max_data_per_block
+    );
+    plan.uncapped_blocks_needed = uncapped_blocks;
+    plan.blocks = std::min(uncapped_blocks, max_fec_blocks);
+
+    // Align individual FEC blocks to blocksize.
+    const auto unaligned_size = payload_bytes / plan.blocks;
+    plan.aligned_block_bytes = ((unaligned_size + (blocksize - 1)) / blocksize) * blocksize;
+
+    const auto first_blocks_shards = plan.aligned_block_bytes / blocksize;
+    const auto prefix_bytes = (plan.blocks - 1) * plan.aligned_block_bytes;
+    const auto last_block_bytes = payload_bytes > prefix_bytes ? payload_bytes - prefix_bytes : 0;
+    const auto last_block_shards = (last_block_bytes + (blocksize - 1)) / blocksize;
+    const auto max_block_data_shards = std::max(first_blocks_shards, last_block_shards);
+
+    if (fec == 0) {
+      plan.effective_fec_percentage = 0;
+      return plan;
+    }
+
+    if (uncapped_blocks <= max_fec_blocks &&
+        fec_expanded_packets(max_block_data_shards, fec, min_parity_shards) <= max_total_shards_per_block) {
+      plan.effective_fec_percentage = fec;
+      return plan;
+    }
+
+    // Clamp FEC percentage to the highest positive integer where every block still fits in
+    // GF(2^8) Reed-Solomon (`data + max(min_parity_shards, ceil(data * F / 100)) <= 255`).
+    int clamped_fec = 0;
+    if (max_block_data_shards > 0 && max_block_data_shards < max_total_shards_per_block) {
+      const auto max_parity = max_total_shards_per_block - max_block_data_shards;
+      if (max_parity >= std::max<std::size_t>(1, min_parity_shards)) {
+        const auto max_fitting_fec = (max_parity * 100) / max_block_data_shards;
+        clamped_fec = std::min<int>(fec, int(std::min<std::size_t>(max_fitting_fec, 255)));
+        while (clamped_fec > 0 &&
+               fec_expanded_packets(max_block_data_shards, clamped_fec, min_parity_shards) > max_total_shards_per_block) {
+          --clamped_fec;
+        }
+      }
+    }
+
+    plan.effective_fec_percentage = clamped_fec;
+    plan.fec_clamped = (clamped_fec > 0 && clamped_fec < fec);
+    plan.fec_skipped = (clamped_fec == 0);
+    return plan;
+  }
+
   /// Proactive Adaptive FEC percentage for ordinary (non-PyroWave) UDP frames.
   /// Preserves full configured parity on IDR frames, during warmup (<2s), for 8s
   /// after any reported FEC recovery/loss hazard, and proactively on multi-batch

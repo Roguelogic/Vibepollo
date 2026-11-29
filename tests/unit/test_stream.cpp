@@ -668,3 +668,96 @@ TEST(BurstGuardPolicy, LeavesOrdinaryFramesUnpacedAndSpacesOversizedOrIdrFrames)
   ASSERT_TRUE(high_br_pace);
   EXPECT_GT(*high_br_pace, 40u);
 }
+
+TEST(FecFramePlanPolicy, GracefullyClampsLargeFramesInsteadOfDroppingImmediatelyToZero) {
+  constexpr std::size_t blocksize = 1408;
+
+  // Ordinary frame (<=848 shards at 20% FEC) keeps full configured parity.
+  const auto exact_boundary = stream::pacing::plan_fec_frame(848 * blocksize, blocksize, 20, 2);
+  EXPECT_EQ(exact_boundary.blocks, 4u);
+  EXPECT_EQ(exact_boundary.effective_fec_percentage, 20);
+  EXPECT_FALSE(exact_boundary.fec_clamped);
+  EXPECT_FALSE(exact_boundary.fec_skipped);
+
+  // One byte past 848 shards (849 shards, would need 5 blocks at 20%):
+  // last block gets 213 shards -> clamps smoothly to 19% (213 + 41 = 254 <= 255), NOT 0%.
+  const auto just_over = stream::pacing::plan_fec_frame(848 * blocksize + 1, blocksize, 20, 2);
+  EXPECT_EQ(just_over.blocks, 4u);
+  EXPECT_EQ(just_over.uncapped_blocks_needed, 5u);
+  EXPECT_EQ(just_over.effective_fec_percentage, 19);
+  EXPECT_TRUE(just_over.fec_clamped);
+  EXPECT_FALSE(just_over.fec_skipped);
+
+  // Typical oversized Retina IDR (~920 shards = ~1.26 MB): keeps 10% parity across all 4 blocks.
+  const auto retina_idr = stream::pacing::plan_fec_frame(920 * blocksize, blocksize, 20, 2);
+  EXPECT_EQ(retina_idr.blocks, 4u);
+  EXPECT_EQ(retina_idr.effective_fec_percentage, 10);
+  EXPECT_TRUE(retina_idr.fec_clamped);
+  EXPECT_FALSE(retina_idr.fec_skipped);
+
+  // Uppermost RS(255) boundary: 1008 shards (252/block) still fits 1% (252 + 3 = 255).
+  const auto max_positive = stream::pacing::plan_fec_frame(1008 * blocksize, blocksize, 20, 2);
+  EXPECT_EQ(max_positive.blocks, 4u);
+  EXPECT_EQ(max_positive.effective_fec_percentage, 1);
+  EXPECT_TRUE(max_positive.fec_clamped);
+  EXPECT_FALSE(max_positive.fec_skipped);
+
+  // One byte past 1008 shards (last block has 253 shards -> 1% needs 3 parity -> 256 > 255):
+  // only here should FEC fall back to 0%.
+  const auto over_rs_limit = stream::pacing::plan_fec_frame(1008 * blocksize + 1, blocksize, 20, 2);
+  EXPECT_EQ(over_rs_limit.blocks, 4u);
+  EXPECT_EQ(over_rs_limit.effective_fec_percentage, 0);
+  EXPECT_FALSE(over_rs_limit.fec_clamped);
+  EXPECT_TRUE(over_rs_limit.fec_skipped);
+
+  // Disabled FEC stays 0% and is never flagged as clamped or skipped.
+  const auto disabled = stream::pacing::plan_fec_frame(950 * blocksize, blocksize, 0, 0);
+  EXPECT_EQ(disabled.blocks, 4u);
+  EXPECT_EQ(disabled.effective_fec_percentage, 0);
+  EXPECT_FALSE(disabled.fec_clamped);
+  EXPECT_FALSE(disabled.fec_skipped);
+
+  // Respect high min_parity_shards so reed_solomon_new() can never exceed 255 shards.
+  const auto high_min_parity = stream::pacing::plan_fec_frame(1000 * blocksize, blocksize, 20, 10);
+  EXPECT_EQ(high_min_parity.effective_fec_percentage, 0);
+  EXPECT_TRUE(high_min_parity.fec_skipped);
+}
+
+TEST(FecFramePlanPolicy, EveryPlannedBlockRespectsReedSolomon255ShardLimit) {
+  constexpr std::size_t blocksize = 1408;
+  for (const int req_fec : {5, 10, 20, 50}) {
+    for (std::size_t shards = 1; shards <= 1040; ++shards) {
+      for (const std::size_t tail_delta : {std::size_t {0}, std::size_t {1}, blocksize - 1}) {
+        const std::size_t payload_bytes = shards == 1 && tail_delta > 0 ? tail_delta : (shards - 1) * blocksize + (tail_delta ? tail_delta : blocksize);
+        const auto plan = stream::pacing::plan_fec_frame(payload_bytes, blocksize, req_fec, 2);
+        ASSERT_GE(plan.blocks, 1u);
+        ASSERT_LE(plan.blocks, 4u);
+        ASSERT_GE(plan.effective_fec_percentage, 0);
+        ASSERT_LE(plan.effective_fec_percentage, req_fec);
+
+        std::size_t max_block_shards = 0;
+        for (std::size_t b = 0; b < plan.blocks; ++b) {
+          const std::size_t start = b * plan.aligned_block_bytes;
+          const std::size_t bytes = (b + 1 == plan.blocks) ?
+                                      (payload_bytes > start ? payload_bytes - start : 0) :
+                                      plan.aligned_block_bytes;
+          const std::size_t data_shards = (bytes + blocksize - 1) / blocksize;
+          max_block_shards = std::max(max_block_shards, data_shards);
+          if (plan.effective_fec_percentage > 0) {
+            EXPECT_LE(
+              stream::pacing::fec_expanded_packets(data_shards, plan.effective_fec_percentage, 2),
+              255u
+            ) << "req_fec=" << req_fec << " payload_bytes=" << payload_bytes << " block=" << b;
+          }
+        }
+        // When clamped below req_fec, verify it selected the maximal fitting integer percentage.
+        if (plan.fec_clamped) {
+          EXPECT_GT(
+            stream::pacing::fec_expanded_packets(max_block_shards, plan.effective_fec_percentage + 1, 2),
+            255u
+          ) << "req_fec=" << req_fec << " payload_bytes=" << payload_bytes;
+        }
+      }
+    }
+  }
+}
