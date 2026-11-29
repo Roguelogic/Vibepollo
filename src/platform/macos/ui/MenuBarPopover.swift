@@ -101,7 +101,6 @@ struct MenuBarPopoverSnapshot: Equatable {
 @MainActor
 final class MenuBarPopoverStore: ObservableObject {
   @Published var snapshot: MenuBarPopoverSnapshot = .empty
-  @Published var isExpanded: Bool = false
 
   var onSnapshotChanged: (() -> Void)?
 
@@ -172,12 +171,10 @@ final class MenuBarPopoverManager: NSObject, NSMenuDelegate {
   private var menu: NSMenu?
   private var headerHostingView: NSHostingView<MenuBarMinimalPopoverView>?
 
-  // Expandable native menu items (toggled via isHidden below the disclosure chevron)
-  private var topSeparatorItem: NSMenuItem?
+  // Native menu items shown directly beneath the live status card
   private var pairItem: NSMenuItem?
   private var settingsItem: NSMenuItem?
   private var stopAppItem: NSMenuItem?
-  private var bottomSeparatorItem: NSMenuItem?
   private var restartItem: NSMenuItem?
   private var quitItem: NSMenuItem?
 
@@ -211,7 +208,6 @@ final class MenuBarPopoverManager: NSObject, NSMenuDelegate {
     guard let menu else { return }
 
     activeAnchorButton = button
-    store.isExpanded = false
     store.start()
     syncDynamicMenuState()
 
@@ -239,16 +235,6 @@ final class MenuBarPopoverManager: NSObject, NSMenuDelegate {
     activeAnchorButton?.highlight(false)
     activeAnchorButton = nil
     store.stop()
-    // Keep current expanded items intact while macOS finishes fading out the closing NSMenu;
-    // show(relativeTo:) resets to collapsed cleanly before the next open.
-  }
-
-  private func toggleExpanded() {
-    let nextExpanded = !store.isExpanded
-    withAnimation(.easeInOut(duration: 0.16)) {
-      store.isExpanded = nextExpanded
-    }
-    syncExpandableItemsVisibility()
   }
 
   private func ensureMenu() {
@@ -261,14 +247,9 @@ final class MenuBarPopoverManager: NSObject, NSMenuDelegate {
     builtMenu.minimumWidth = Self.menuWidth
     builtMenu.delegate = self
 
-    let rootView = MenuBarMinimalPopoverView(
-      store: store,
-      onToggleExpanded: { [weak self] in
-        self?.toggleExpanded()
-      }
-    )
+    let rootView = MenuBarMinimalPopoverView(store: store)
     let hosting = NSHostingView(rootView: rootView)
-    hosting.frame = NSRect(x: 0, y: 0, width: Self.menuWidth, height: 150)
+    hosting.frame = NSRect(x: 0, y: 0, width: Self.menuWidth, height: 132)
 
     let topItem = NSMenuItem()
     topItem.view = hosting
@@ -308,17 +289,14 @@ final class MenuBarPopoverManager: NSObject, NSMenuDelegate {
     )
 
     for item in [sep1, pair, settings, stopApp, sep2, restart, quit] {
-      item.isHidden = true
       builtMenu.addItem(item)
     }
 
     self.menu = builtMenu
     self.headerHostingView = hosting
-    self.topSeparatorItem = sep1
     self.pairItem = pair
     self.settingsItem = settings
     self.stopAppItem = stopApp
-    self.bottomSeparatorItem = sep2
     self.restartItem = restart
     self.quitItem = quit
 
@@ -346,28 +324,17 @@ final class MenuBarPopoverManager: NSObject, NSMenuDelegate {
     pairItem?.title = l10n.pick("기기 페어링 (PIN)...", "Pair Device (PIN)...")
     settingsItem?.title = l10n.pick("설정...", "Settings...")
     stopAppItem?.title = l10n.pick("원격 세션 종료", "End Remote Session")
+    stopAppItem?.isHidden = !store.snapshot.appRunning
     restartItem?.title = l10n.pick("Vibepollo 재시작", "Restart Vibepollo")
     quitItem?.title = l10n.pick("Vibepollo 종료", "Quit Vibepollo")
-    syncExpandableItemsVisibility()
     syncHeaderViewSize()
-  }
-
-  private func syncExpandableItemsVisibility() {
-    let expanded = store.isExpanded
-    topSeparatorItem?.isHidden = !expanded
-    pairItem?.isHidden = !expanded
-    settingsItem?.isHidden = !expanded
-    stopAppItem?.isHidden = !expanded || !store.snapshot.appRunning
-    bottomSeparatorItem?.isHidden = !expanded
-    restartItem?.isHidden = !expanded
-    quitItem?.isHidden = !expanded
   }
 
   private func syncHeaderViewSize() {
     guard let hosting = headerHostingView else { return }
     hosting.frame.size.width = Self.menuWidth
     hosting.layoutSubtreeIfNeeded()
-    let targetHeight = max(ceil(hosting.fittingSize.height), 120)
+    let targetHeight = max(ceil(hosting.fittingSize.height), 100)
     if abs(hosting.frame.size.height - targetHeight) > 0.5
       || abs(hosting.frame.size.width - Self.menuWidth) > 0.5
     {
@@ -441,42 +408,10 @@ private struct MinimalMetricRow: View {
   }
 }
 
-// MARK: - Disclosure Bar (BetterDisplay Style)
-
-private struct PopoverDisclosureBar: View {
-  let isExpanded: Bool
-  let accessibilityLabel: String
-  let onToggle: () -> Void
-
-  @ViewState private var hovered = false
-
-  var body: some View {
-    Button(action: onToggle) {
-      Image(systemName: "chevron.down")
-        .font(.system(size: 11, weight: .semibold))
-        .foregroundStyle(hovered ? .primary : .secondary)
-        .rotationEffect(.degrees(isExpanded ? 180 : 0))
-        .frame(maxWidth: .infinity)
-        .frame(height: 20)
-        .background(
-          RoundedRectangle(cornerRadius: 7, style: .continuous)
-            .fill(hovered ? Color.primary.opacity(0.07) : Color.clear)
-        )
-        .contentShape(Rectangle())
-    }
-    .buttonStyle(.plain)
-    .accessibilityLabel(accessibilityLabel)
-    .onHover { isHovering in
-      hovered = isHovering
-    }
-  }
-}
-
-// MARK: - Main Minimalist Menu Header View (Streaming & Encoder + Disclosure Toggle)
+// MARK: - Main Minimalist Menu Header View (Streaming & Encoder Status)
 
 struct MenuBarMinimalPopoverView: View {
   @ObservedObject var store: MenuBarPopoverStore
-  let onToggleExpanded: () -> Void
 
   private var l10n: L10n { store.l10n }
   private var snap: MenuBarPopoverSnapshot { store.snapshot }
@@ -493,18 +428,9 @@ struct MenuBarMinimalPopoverView: View {
       .frame(maxWidth: .infinity, alignment: .leading)
       .padding(10)
       .background(.fill.quaternary, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-
-      PopoverDisclosureBar(
-        isExpanded: store.isExpanded,
-        accessibilityLabel: store.isExpanded
-          ? l10n.pick("메뉴 접기", "Collapse Menu")
-          : l10n.pick("메뉴 펼치기", "Expand Menu"),
-        onToggle: onToggleExpanded
-      )
     }
     .padding(.horizontal, 10)
-    .padding(.top, 6)
-    .padding(.bottom, 2)
+    .padding(.vertical, 6)
     .frame(width: 252, alignment: .top)
   }
 
