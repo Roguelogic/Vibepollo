@@ -24,6 +24,7 @@
 
 // local includes
 #include "config.h"
+#include "globals.h"
 #include "httpcommon.h"
 #include "logging.h"
 #include "nvhttp.h"  // for save_state persistence hooks
@@ -1007,10 +1008,9 @@ namespace update {
     if (interval_secs <= 0) {
       return;
     }
-    std::thread([]() {
-      std::this_thread::sleep_for(3s);
+    task_pool.pushDelayed([]() {
       trigger_check(false);
-    }).detach();
+    }, 3s);
   }
 
   void periodic() {

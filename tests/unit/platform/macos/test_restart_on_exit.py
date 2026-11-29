@@ -57,8 +57,6 @@ extern "C" int guarded_open_np(const char *path, const uint64_t *guard, unsigned
 #endif
 
 namespace {{
-  std::mutex g_restart_override_mutex;
-  std::string g_restart_executable_override;
   char **g_test_argv = nullptr;
 }}  // namespace
 

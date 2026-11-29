@@ -2,67 +2,11 @@
  * @file src/platform/macos/sc_video.m
  * @brief Definitions for ScreenCaptureKit video capture on macOS.
  */
-// standard includes
-#include <stdlib.h>
-
 // platform includes
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
 
 // local includes
-#import "av_audio_policy.h"
 #import "sc_video.h"
-
-typedef struct {
-  CFTypeRef filter;
-  CFTypeRef configuration;
-  CFTypeRef delegate;
-  CFTypeRef stream;
-} sc_stream_init_ctx_t;
-
-static void sc_stream_init_release_ctx(sc_stream_init_ctx_t *ctx, bool release_stream) {
-  if (ctx == NULL) {
-    return;
-  }
-  if (release_stream && ctx->stream != NULL) {
-    CFRelease(ctx->stream);
-    ctx->stream = NULL;
-  }
-  if (ctx->delegate != NULL) {
-    CFRelease(ctx->delegate);
-    ctx->delegate = NULL;
-  }
-  if (ctx->configuration != NULL) {
-    CFRelease(ctx->configuration);
-    ctx->configuration = NULL;
-  }
-  if (ctx->filter != NULL) {
-    CFRelease(ctx->filter);
-    ctx->filter = NULL;
-  }
-  free(ctx);
-}
-
-static bool sc_stream_init_work(void *raw_ctx) {
-  @autoreleasepool {
-    sc_stream_init_ctx_t *ctx = (sc_stream_init_ctx_t *) raw_ctx;
-    SCContentFilter *filter = (__bridge SCContentFilter *) ctx->filter;
-    SCStreamConfiguration *configuration = (__bridge SCStreamConfiguration *) ctx->configuration;
-    id<SCStreamDelegate> delegate = (__bridge id<SCStreamDelegate>) ctx->delegate;
-    SCStream *stream = [[SCStream alloc] initWithFilter:filter configuration:configuration delegate:delegate];
-    if (stream == nil) {
-      return false;
-    }
-    ctx->stream = (__bridge_retained CFTypeRef) stream;
-    return true;
-  }
-}
-
-static void sc_stream_init_abandoned(void *raw_ctx, bool ok) {
-  (void) ok;
-  @autoreleasepool {
-    sc_stream_init_release_ctx((sc_stream_init_ctx_t *) raw_ctx, true);
-  }
-}
 
 static NSHashTable<SCVideo *> *sActiveSCVideos = nil;
 static BOOL sGlobalShowsCursor = YES;
@@ -439,7 +383,6 @@ bool macos_sc_sample_screen_rect(CMSampleBufferRef sample_buffer, double *x, dou
 }
 
 - (dispatch_semaphore_t)capture:(FrameCallbackBlock)frameCallback {
-  self.coreAudioBlocked = NO;
   SCStreamConfiguration *configuration = [self makeStreamConfiguration];
 
   SCVideoCapture *capture = [[SCVideoCapture alloc] init];
@@ -456,46 +399,10 @@ bool macos_sc_sample_screen_rect(CMSampleBufferRef sample_buffer, double *x, dou
   }
 
   SCContentFilter *filter = [[SCContentFilter alloc] initWithDisplay:_display excludingWindows:@[]];
-
-  // ScreenCaptureKit's -[SCStream initWithFilter:configuration:delegate:] synchronously calls
-  // CMAudioDeviceClockCreate -> CoreAudio HALSystem::CheckOutInstance() even for video-only
-  // streams. Bound the call via the shared CoreAudio guard so an unresponsive coreaudiod never
-  // wedges video::capture on a black screen or trips the 10-second teardown watchdog.
-  sc_stream_init_ctx_t *init_ctx = (sc_stream_init_ctx_t *) calloc(1, sizeof(sc_stream_init_ctx_t));
-  if (init_ctx == NULL) {
+  capture.stream = [[SCStream alloc] initWithFilter:filter configuration:configuration delegate:capture];
+  if (capture.stream == nil) {
     return nil;
   }
-  init_ctx->filter = (__bridge_retained CFTypeRef) filter;
-  init_ctx->configuration = (__bridge_retained CFTypeRef) configuration;
-  init_ctx->delegate = (__bridge_retained CFTypeRef) capture;
-
-  const int init_status = platf_coreaudio_run_bounded(
-    3000,
-    true,
-    sc_stream_init_work,
-    sc_stream_init_abandoned,
-    init_ctx
-  );
-  if (init_status == PLATF_COREAUDIO_CALL_TIMED_OUT) {
-    // Worker thread still owns init_ctx and will release it in sc_stream_init_abandoned.
-    self.coreAudioBlocked = YES;
-    self.stopReason = @"ScreenCaptureKit stream init timed out (coreaudiod unresponsive)";
-    return nil;
-  }
-  if (init_status == PLATF_COREAUDIO_CALL_SKIPPED_BLOCKED) {
-    sc_stream_init_release_ctx(init_ctx, true);
-    self.coreAudioBlocked = YES;
-    self.stopReason = @"Skipped ScreenCaptureKit stream init while CoreAudio is blocked";
-    return nil;
-  }
-  if (init_status != PLATF_COREAUDIO_CALL_OK || init_ctx->stream == NULL) {
-    sc_stream_init_release_ctx(init_ctx, true);
-    return nil;
-  }
-
-  capture.stream = (__bridge_transfer SCStream *) init_ctx->stream;
-  init_ctx->stream = NULL;
-  sc_stream_init_release_ctx(init_ctx, false);
 
   if (!self.directDelivery) {
     [capture setupFrameSource];

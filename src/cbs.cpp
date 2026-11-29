@@ -277,11 +277,15 @@ namespace cbs {
       if (hevc) {
         if (unit.type == HEVC_NAL_VPS) {
           auto *vps = static_cast<H265RawVPS *>(unit.content);
-          vps->profile_tier_level.general_profile_compatibility_flag[4] = 1;
-          patched = true;
+          if (vps->profile_tier_level.general_profile_idc == 4) {
+            vps->profile_tier_level.general_profile_compatibility_flag[4] = 1;
+            patched = true;
+          }
         } else if (unit.type == HEVC_NAL_SPS) {
           auto *sps = static_cast<H265RawSPS *>(unit.content);
-          sps->profile_tier_level.general_profile_compatibility_flag[4] = 1;
+          if (sps->profile_tier_level.general_profile_idc == 4) {
+            sps->profile_tier_level.general_profile_compatibility_flag[4] = 1;
+          }
           sps->vui_parameters_present_flag = 1;
           auto &vui = sps->vui;
           vui.bitstream_restriction_flag = 1;

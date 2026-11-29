@@ -97,8 +97,23 @@ namespace platf {
       if (is_loginwindow_session()) {
         return true;
       }
+      static std::atomic<int64_t> last_check_ms {0};
+      static std::atomic<bool> cached_result {false};
       if (!IsSecureEventInputEnabled()) {
+        last_check_ms.store(0, std::memory_order_relaxed);
         return false;
+      }
+
+      // IsSecureEventInputEnabled() frequently stays enabled in background browsers/terminals;
+      // cache the WindowServer session lookup + proc_pidpath result briefly so normal typing
+      // does not perform an IPC + syscall on every key down/up.
+      const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now().time_since_epoch()
+      )
+                            .count();
+      const auto prev_ms = last_check_ms.load(std::memory_order_acquire);
+      if (prev_ms != 0 && (now_ms - prev_ms) < 250) {
+        return cached_result.load(std::memory_order_relaxed);
       }
 
       bool screen_locked = false;
@@ -125,20 +140,22 @@ namespace platf {
         }
       }
 
-      if (screen_locked) {
-        return true;
-      }
-
-      std::string_view owner_path;
-      char path_buf[PROC_PIDPATHINFO_MAXSIZE] {};
-      if (secure_pid > 0) {
-        const int len = proc_pidpath(secure_pid, path_buf, sizeof(path_buf));
-        if (len > 0) {
-          owner_path = std::string_view(path_buf, static_cast<std::size_t>(len));
+      bool result = screen_locked;
+      if (!result) {
+        std::string_view owner_path;
+        char path_buf[PROC_PIDPATHINFO_MAXSIZE] {};
+        if (secure_pid > 0) {
+          const int len = proc_pidpath(secure_pid, path_buf, sizeof(path_buf));
+          if (len > 0) {
+            owner_path = std::string_view(path_buf, static_cast<std::size_t>(len));
+          }
         }
+        result = should_use_system_password_input(false, true, false, owner_path);
       }
 
-      return should_use_system_password_input(false, true, false, owner_path);
+      cached_result.store(result, std::memory_order_relaxed);
+      last_check_ms.store(now_ms, std::memory_order_release);
+      return result;
     }
 
     struct symbolic_hotkey_t {

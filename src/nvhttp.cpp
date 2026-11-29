@@ -3708,21 +3708,6 @@ namespace nvhttp {
       }
     }
 
-    // moonlight-qt (PcView.qml:307) has an unimplemented `onRejected: // FIXME: We should interrupt pairing here`,
-    // leaving cancelled `PendingPairingTask` QNetworkReply sockets waiting with `timeoutMs = 0`.
-    // Immediately returning Error 409 (or closing the socket) when the user clicks to pair again causes
-    // the orphaned task #1 to emit `pairingCompleted(error)` and immediately close `pairDialog` #2 in a
-    // permanent ping-pong loop. Parking superseded responses silently prevents task #1 from killing `pairDialog` #2.
-    std::vector<decltype(pair_session_t::async_insert_pin.response)> parked_superseded_pairing_responses;
-
-    void park_superseded_pairing_response(pair_session_t &session) {
-      constexpr std::size_t max_parked = 8;
-      if (parked_superseded_pairing_responses.size() >= max_parked) {
-        parked_superseded_pairing_responses.erase(parked_superseded_pairing_responses.begin());
-      }
-      parked_superseded_pairing_responses.push_back(std::move(session.async_insert_pin.response));
-    }
-
     void expire_pairing_sessions_locked(const std::chrono::steady_clock::time_point now) {
       for (auto session = map_id_sess.begin(); session != map_id_sess.end();) {
         if (now - session->second.created_at <= pairing_session_expiry) {
@@ -3731,9 +3716,6 @@ namespace nvhttp {
         }
         close_pending_pairing_response(session->second, 408, "Pairing request expired"sv);
         session = map_id_sess.erase(session);
-      }
-      if (map_id_sess.empty() && !parked_superseded_pairing_responses.empty()) {
-        parked_superseded_pairing_responses.clear();
       }
     }
 
@@ -4211,7 +4193,7 @@ namespace nvhttp {
             return;
           }
           if (replacing) {
-            park_superseded_pairing_response(existing->second);
+            close_pending_pairing_response(existing->second, 409, "Pairing request replaced by a newer request from the same client"sv);
             map_id_sess.erase(existing);
           }
           pair_session_t sess;
@@ -8026,7 +8008,6 @@ launch_session->exact_target_hold.reset();
     {
       std::lock_guard pairing_lock {pairing_sessions_mutex};
       map_id_sess.clear();
-      parked_superseded_pairing_responses.clear();
     }
     https_server.stop();
     http_server.stop();

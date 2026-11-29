@@ -28,7 +28,6 @@
 #include "src/config.h"
 #include "src/logging.h"
 #include "src/platform/common.h"
-#include "src/platform/macos/av_audio_policy.h"
 #include "src/platform/macos/av_img_t.h"
 #include "src/platform/macos/av_video.h"
 #include "src/platform/macos/display_policy.h"
@@ -755,13 +754,6 @@ namespace platf {
       }
       [on_frame release];  // the capture keeps its own reference
       if (signal == nil) {
-        if ([av_capture isKindOfClass:[SCVideo class]] &&
-            static_cast<SCVideo *>(av_capture).coreAudioBlocked &&
-            cg_stream_api_t::get().available()) {
-          BOOST_LOG(warning) << "ScreenCaptureKit capture blocked by unresponsive coreaudiod on display "sv
-                             << display_id << "; reinitializing with CGDisplayStream fallback"sv;
-          return restart_status();
-        }
         return capture_e::error;
       }
       auto stop_capture_guard = util::fail_guard([this, signal]() {
@@ -1163,10 +1155,9 @@ namespace platf {
     // AVCaptureScreenInput delivers no frames from virtual displays, nor HDR; ScreenCaptureKit does.
     if (remote_monitor || macos_virtual_display::active_display_id() == display->display_id || display->hdr || hwdevice_type == platf::mem_type_e::videotoolbox) {
       const bool loginwindow = platf::is_loginwindow_session();
-      const bool coreaudio_blocked = av_audio_policy::shared_coreaudio_guard().has_blocked_calls();
       const bool has_cg_stream = cg_stream_api_t::get().available();
       SCVideo *capture = nil;
-      if ((!loginwindow && !coreaudio_blocked) || !has_cg_stream) {
+      if (!loginwindow || !has_cg_stream) {
         capture = [[SCVideo alloc] initWithDisplay:display->display_id frameRate:config.framerate];
       }
       if (capture) {
@@ -1186,9 +1177,6 @@ namespace platf {
       } else if (has_cg_stream) {
         if (loginwindow) {
           BOOST_LOG(info) << "LoginWindow session detected; using CGDisplayStream capture for display "sv << display->display_id;
-        } else if (coreaudio_blocked) {
-          BOOST_LOG(warning) << "CoreAudio is unresponsive; skipping ScreenCaptureKit for display "sv << display->display_id
-                             << " and falling back to CGDisplayStream capture"sv;
         } else {
           BOOST_LOG(info) << "ScreenCaptureKit unavailable for display "sv << display->display_id
                           << "; falling back to CGDisplayStream capture"sv;

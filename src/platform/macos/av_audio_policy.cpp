@@ -6,8 +6,8 @@
 
 #include <algorithm>
 #include <condition_variable>
+#include <dispatch/dispatch.h>
 #include <mutex>
-#include <thread>
 #include <utility>
 
 namespace platf::av_audio_policy {
@@ -45,38 +45,49 @@ namespace platf::av_audio_policy {
       std::shared_ptr<std::atomic<std::size_t>> blocked_calls;
     };
 
+    struct job_ctx_t {
+      std::shared_ptr<call_state_t> state;
+      std::function<bool()> work;
+      std::function<void(bool)> on_abandoned_complete;
+    };
+
     auto state = std::make_shared<call_state_t>();
     state->blocked_calls = _blocked_calls;
 
-    std::thread worker([state, work = std::move(work), on_abandoned_complete = std::move(on_abandoned_complete)]() mutable {
-      bool ok = false;
-      try {
-        ok = work();
-      } catch (...) {
-        ok = false;
-      }
-
-      bool was_abandoned = false;
-      {
-        std::lock_guard lock {state->mutex};
-        state->work_ok = ok;
-        state->finished = true;
-        was_abandoned = state->abandoned;
-        state->cv.notify_one();
-      }
-
-      if (was_abandoned) {
-        if (on_abandoned_complete) {
-          try {
-            on_abandoned_complete(ok);
-          } catch (...) {}
+    auto *job = new job_ctx_t {state, std::move(work), std::move(on_abandoned_complete)};
+    dispatch_async_f(
+      dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
+      job,
+      [](void *raw) {
+        std::unique_ptr<job_ctx_t> ctx {static_cast<job_ctx_t *>(raw)};
+        bool ok = false;
+        try {
+          ok = ctx->work();
+        } catch (...) {
+          ok = false;
         }
-        if (state->blocked_calls) {
-          state->blocked_calls->fetch_sub(1, std::memory_order_acq_rel);
+
+        bool was_abandoned = false;
+        {
+          std::lock_guard lock {ctx->state->mutex};
+          ctx->state->work_ok = ok;
+          ctx->state->finished = true;
+          was_abandoned = ctx->state->abandoned;
+          ctx->state->cv.notify_one();
+        }
+
+        if (was_abandoned) {
+          if (ctx->on_abandoned_complete) {
+            try {
+              ctx->on_abandoned_complete(ok);
+            } catch (...) {}
+          }
+          if (ctx->state->blocked_calls) {
+            ctx->state->blocked_calls->fetch_sub(1, std::memory_order_acq_rel);
+          }
         }
       }
-    });
-    worker.detach();
+    );
 
     std::unique_lock lock {state->mutex};
     const auto clamped_timeout = timeout.count() > 0 ? timeout : std::chrono::milliseconds {0};
@@ -153,43 +164,3 @@ namespace platf::av_audio_policy {
     return _samples;
   }
 }  // namespace platf::av_audio_policy
-
-extern "C" {
-  bool platf_coreaudio_has_blocked_calls(void) {
-    return platf::av_audio_policy::shared_coreaudio_guard().has_blocked_calls();
-  }
-
-  int platf_coreaudio_run_bounded(
-    uint32_t timeout_ms,
-    bool skip_if_blocked,
-    platf_coreaudio_work_fn work,
-    platf_coreaudio_abandoned_fn on_abandoned,
-    void *ctx
-  ) {
-    using namespace platf::av_audio_policy;
-    if (!work) {
-      return PLATF_COREAUDIO_CALL_FAILED;
-    }
-    const auto res = shared_coreaudio_guard().run_bounded(
-      std::chrono::milliseconds {timeout_ms},
-      skip_if_blocked,
-      [work, ctx]() -> bool {
-        return work(ctx);
-      },
-      on_abandoned ?
-        std::function<void(bool)> {[on_abandoned, ctx](bool ok) {
-          on_abandoned(ctx, ok);
-        }} :
-        std::function<void(bool)> {}
-    );
-    switch (res.status) {
-      case bounded_call_status_e::completed:
-        return res.ok ? PLATF_COREAUDIO_CALL_OK : PLATF_COREAUDIO_CALL_FAILED;
-      case bounded_call_status_e::timed_out:
-        return PLATF_COREAUDIO_CALL_TIMED_OUT;
-      case bounded_call_status_e::skipped_blocked:
-      default:
-        return PLATF_COREAUDIO_CALL_SKIPPED_BLOCKED;
-    }
-  }
-}

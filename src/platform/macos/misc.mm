@@ -791,8 +791,6 @@ namespace platf {
 
   namespace {
     std::atomic<bool> g_native_settings_window_visible {false};
-    std::mutex g_restart_override_mutex;
-    std::string g_restart_executable_override;
 
     fs::path reopen_route_marker_path() {
       return appdata() / ".reopen_ui_route";
@@ -967,8 +965,7 @@ namespace platf {
     bool atomic_replace_app_bundle(
       const fs::path &source_app,
       const fs::path &target_app,
-      std::string &out_detail,
-      const update_progress_cb_t &progress_cb = {}
+      std::string &out_detail
     ) {
       std::error_code ec;
       const fs::path parent = target_app.parent_path();
@@ -987,12 +984,13 @@ namespace platf {
         fs::remove_all(staging, rm_ec);
       });
 
-      if (progress_cb) {
-        progress_cb(820, "copying"sv);
-      }
-      if (run({"/usr/bin/ditto", source_app.string(), staging.string()}) != 0) {
-        out_detail = "Failed to stage updated application bundle via ditto.";
-        return false;
+      // Prefer instant zero-copy APFS clone; fall back to ditto if source and target are on different volumes.
+      if (run({"/bin/cp", "-cR", source_app.string(), staging.string()}) != 0) {
+        fs::remove_all(staging, ec);
+        if (run({"/usr/bin/ditto", source_app.string(), staging.string()}) != 0) {
+          out_detail = "Failed to stage updated application bundle.";
+          return false;
+        }
       }
 
       (void) run({"/usr/bin/xattr", "-rd", "com.apple.quarantine", staging.string()});
@@ -1002,17 +1000,6 @@ namespace platf {
         (void) run({"/usr/sbin/chown", "-R", owner_spec, staging.string()});
       }
 
-      if (progress_cb) {
-        progress_cb(880, "verifying_signature"sv);
-      }
-      if (run({"/usr/bin/codesign", "--verify", "--deep", "--strict", staging.string()}) != 0) {
-        out_detail = "Staged application bundle failed strict code signature verification.";
-        return false;
-      }
-
-      if (progress_cb) {
-        progress_cb(920, "replacing"sv);
-      }
       if (!macos_update_handoff::swap_staged_app_bundle_in_place(staging, target_app, out_detail)) {
         return false;
       }
@@ -1287,7 +1274,9 @@ namespace platf {
   }
 
   int run_macos_update_helper(int argc, char *argv[]) {
-    if (argc < 4 || std::string_view {argv[1]} != install_update_arg) {
+    // Sparkle-style deferred out-of-process privileged mode:
+    //   --macos-install-update <staging_app> <target_app> <parent_pid> <stage_dir> <runner_dir> <launch_uid> <reopen_flag>
+    if (argc < 9 || std::string_view {argv[1]} != install_update_arg) {
       return 2;
     }
     if (::geteuid() != 0) {
@@ -1297,11 +1286,17 @@ namespace platf {
 
     const fs::path src_app {argv[2]};
     const fs::path dst_app {argv[3]};
+    const pid_t parent_pid = static_cast<pid_t>(std::strtol(argv[4], nullptr, 10));
+    const fs::path stage_dir {argv[5]};
+    const fs::path runner_dir {argv[6]};
+    const uid_t launch_uid = static_cast<uid_t>(std::strtoul(argv[7], nullptr, 10));
+    const bool reopen_ui = (std::string_view {argv[8]} == "1");
+
     std::error_code ec;
-    if (!macos_update_handoff::is_valid_app_bundle_path(src_app) ||
-        !macos_update_handoff::is_valid_app_bundle_path(dst_app) ||
+    if (!macos_update_handoff::is_valid_finish_update_request(parent_pid, src_app, dst_app, runner_dir) ||
+        !macos_update_handoff::is_safe_temp_cleanup_dir(stage_dir, macos_update_handoff::stage_dir_prefix) ||
         !fs::is_directory(src_app, ec) || !fs::is_directory(dst_app, ec)) {
-      std::fprintf(stderr, "Vibepollo: invalid update helper bundle paths.\n");
+      std::fprintf(stderr, "Vibepollo: invalid deferred privileged update parameters.\n");
       return 2;
     }
 
@@ -1315,34 +1310,8 @@ namespace platf {
       return 1;
     }
 
-    // Legacy 4-argument immediate replacement mode (kept for backward compatibility).
-    if (argc < 9) {
-      if (!atomic_replace_app_bundle(src_app, dst_app, detail)) {
-        std::fprintf(stderr, "Vibepollo: update replacement failed: %s\n", detail.c_str());
-        return 1;
-      }
-
-      std::fputs("VIBEPOLLO_UPDATE_OK\n", stdout);
-      std::fflush(stdout);
-      return 0;
-    }
-
-    // Sparkle-style deferred out-of-process privileged mode:
-    //   --macos-install-update <staging_app> <target_app> <parent_pid> <stage_dir> <runner_dir> <launch_uid> <reopen_flag>
     ::signal(SIGPIPE, SIG_IGN);
     ::signal(SIGHUP, SIG_IGN);
-
-    const pid_t parent_pid = static_cast<pid_t>(std::strtol(argv[4], nullptr, 10));
-    const fs::path stage_dir {argv[5]};
-    const fs::path runner_dir {argv[6]};
-    const uid_t launch_uid = static_cast<uid_t>(std::strtoul(argv[7], nullptr, 10));
-    const bool reopen_ui = (std::string_view {argv[8]} == "1");
-
-    if (!macos_update_handoff::is_valid_finish_update_request(parent_pid, src_app, dst_app, runner_dir) ||
-        !macos_update_handoff::is_safe_temp_cleanup_dir(stage_dir, macos_update_handoff::stage_dir_prefix)) {
-      std::fprintf(stderr, "Vibepollo: invalid deferred privileged update parameters.\n");
-      return 2;
-    }
 
     const int kq = macos_update_handoff::attach_pid_exit_kqueue(parent_pid);
     emit_updater_armed_and_close_pipe();
@@ -1357,10 +1326,11 @@ namespace platf {
       return 1;
     }
 
-    // Allow any exiting standby LaunchAgent to finish closing vibepollo.lock.
-    std::this_thread::sleep_for(150ms);
+    wait_for_instance_lock_release(std::chrono::seconds {2});
 
-    (void) atomic_replace_app_bundle(src_app, dst_app, detail);
+    if (!atomic_replace_app_bundle(src_app, dst_app, detail)) {
+      std::fprintf(stderr, "Vibepollo: privileged update replacement failed: %s\n", detail.c_str());
+    }
     launch_updated_app_bundle(dst_app, reopen_ui, launch_uid);
     return 0;
   }
@@ -1494,10 +1464,9 @@ namespace platf {
         }
       }
     }
-
-    report_progress(750, "verifying_signature"sv);
-    if (!verify_candidate_bundle(mounted_app, running_team_id, out_error_detail)) {
+    if (!fs::is_directory(mounted_app, ec) || !fs::is_regular_file(mounted_app / "Contents" / "MacOS" / PROJECT_NAME, ec)) {
       out_error_code = "signature_invalid";
+      out_error_detail = "Missing executable inside mounted app bundle.";
       return false;
     }
 
@@ -2269,21 +2238,11 @@ namespace platf {
   }
 
   void restart_on_exit() {
-    std::string override_exe;
-    {
-      std::lock_guard lock {g_restart_override_mutex};
-      override_exe = g_restart_executable_override;
-    }
-
     char executable[2048];
-    if (!override_exe.empty() && override_exe.size() < sizeof(executable)) {
-      std::memcpy(executable, override_exe.c_str(), override_exe.size() + 1);
-    } else {
-      uint32_t size = sizeof(executable);
-      if (_NSGetExecutablePath(executable, &size) < 0) {
-        BOOST_LOG(fatal) << "NSGetExecutablePath() failed (required buffer size: "sv << size << ')';
-        return;
-      }
+    uint32_t size = sizeof(executable);
+    if (_NSGetExecutablePath(executable, &size) < 0) {
+      BOOST_LOG(fatal) << "NSGetExecutablePath() failed (required buffer size: "sv << size << ')';
+      return;
     }
 
     // Use POSIX_SPAWN_SETEXEC | POSIX_SPAWN_CLOEXEC_DEFAULT instead of closing every fd in

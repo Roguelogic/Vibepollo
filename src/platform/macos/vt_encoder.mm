@@ -284,11 +284,11 @@ namespace {
           BOOST_LOG(info) << "VideoToolbox: enabled low-latency H.264 MotionEstimationSearchMode=1 (128x64)"sv;
         }
       }
-      // GFN Multi-Slice parallel encoding: enforce >= 4 slices per frame on Retina streams even when
-      // the client negotiates slicesPerFrame=1 so encoders and client decoders pipeline slices concurrently.
-      const int target_slices = std::max(config.slicesPerFrame, 4);
+      // Honor client-negotiated slicesPerFrame instead of forcing multi-slice overhead when
+      // the client requested single-slice encoding.
+      const int target_slices = std::max(config.slicesPerFrame, 1);
       int applied_slices = 1;
-      if (set_int_property(CFSTR("NumberOfSlices"), target_slices, "NumberOfSlices"sv)) {
+      if (target_slices > 1 && set_int_property(CFSTR("NumberOfSlices"), target_slices, "NumberOfSlices"sv)) {
         applied_slices = target_slices;
         BOOST_LOG(info) << "VideoToolbox: enabled hardware multi-slice encoding ("sv << target_slices << " slices/frame)"sv;
       }
