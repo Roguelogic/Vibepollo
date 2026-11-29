@@ -298,9 +298,6 @@ int main(int argc, char *argv[]) {
   if (argc > 1 && (argv[1] == platf::install_loginscreen_agent_arg || argv[1] == platf::remove_loginscreen_agent_arg)) {
     return platf::run_loginscreen_agent_helper(argc, argv);
   }
-  if (argc > 1 && argv[1] == platf::aqua_handoff_arg) {
-    return platf::run_aqua_handoff_helper(argc, argv);
-  }
   if (argc > 1 && argv[1] == platf::install_update_arg) {
     return platf::run_macos_update_helper(argc, argv);
   }
@@ -828,8 +825,6 @@ int main(int argc, char *argv[]) {
           }
           std::this_thread::sleep_for(120ms);
         }
-        platf::abort_open_loginwindow_tcp_clients();
-        platf::spawn_loginwindow_aqua_handoff();
         std::_Exit(0);
       }
       shutdown_signal_requested.store(true, std::memory_order_relaxed);

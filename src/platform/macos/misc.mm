@@ -614,10 +614,9 @@ namespace platf {
     if (is_loginwindow_session()) {
       return;
     }
-    const std::array<std::uint16_t, 4> ports {
+    const std::array<std::uint16_t, 3> ports {
       static_cast<std::uint16_t>(base_port >= 5 ? base_port - 5 : 0),
       base_port,
-      static_cast<std::uint16_t>(base_port + 1),
       static_cast<std::uint16_t>(base_port + 21)
     };
 
@@ -653,257 +652,6 @@ namespace platf {
         break;
       }
     }
-  }
-
-  void abort_open_loginwindow_tcp_clients() {
-    if (!is_loginwindow_session()) {
-      return;
-    }
-    const long open_max = std::min<long>(::sysconf(_SC_OPEN_MAX), 1024);
-    for (int fd = 3; fd < open_max; ++fd) {
-      int sock_type = 0;
-      socklen_t type_len = sizeof(sock_type);
-      if (::getsockopt(fd, SOL_SOCKET, SO_TYPE, &sock_type, &type_len) != 0 || sock_type != SOCK_STREAM) {
-        continue;
-      }
-      sockaddr_storage peer {};
-      socklen_t peer_len = sizeof(peer);
-      if (::getpeername(fd, reinterpret_cast<sockaddr *>(&peer), &peer_len) != 0) {
-        continue;
-      }
-      linger lg {1, 0};
-      (void) ::setsockopt(fd, SOL_SOCKET, SO_LINGER, &lg, sizeof(lg));
-      (void) ::close(fd);
-    }
-  }
-
-  void spawn_loginwindow_aqua_handoff() {
-    if (!is_loginwindow_session() || geteuid() != 0) {
-      return;
-    }
-    const char *owner_cfg_env = std::getenv("VIBEPOLLO_OWNER_CONFIG_DIR");
-    if (owner_cfg_env == nullptr || owner_cfg_env[0] == '\0') {
-      return;
-    }
-    const fs::path owner_cfg {owner_cfg_env};
-    struct stat st {};
-    if (::stat(owner_cfg.c_str(), &st) != 0 &&
-        (owner_cfg.parent_path().empty() || ::stat(owner_cfg.parent_path().c_str(), &st) != 0)) {
-      return;
-    }
-    if (st.st_uid == 0) {
-      return;
-    }
-
-    char executable[2048];
-    uint32_t exec_size = sizeof(executable);
-    if (_NSGetExecutablePath(executable, &exec_size) != 0) {
-      return;
-    }
-    std::error_code ec;
-    const fs::path canon_exec = fs::weakly_canonical(fs::path {executable}, ec);
-    const std::string exe = (!ec && !canon_exec.empty()) ? canon_exec.string() : std::string {executable};
-
-    constexpr std::string_view handoff_label = PROJECT_FQDN ".aqua-handoff";
-    const fs::path handoff_plist = fs::path {loginwindow_runtime_root} / "aqua-handoff.plist";
-    const std::string uid_str = std::to_string(st.st_uid);
-    const std::string pid_str = std::to_string(::getpid());
-
-    const std::string plist_xml =
-      "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
-      "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
-      "<plist version=\"1.0\">\n"
-      "<dict>\n"
-      "  <key>Label</key>\n"
-      "  <string>" + xml_escape(handoff_label) + "</string>\n"
-      "  <key>ProgramArguments</key>\n"
-      "  <array>\n"
-      "    <string>" + xml_escape(exe) + "</string>\n"
-      "    <string>" + xml_escape(aqua_handoff_arg) + "</string>\n"
-      "    <string>" + xml_escape(uid_str) + "</string>\n"
-      "    <string>" + xml_escape(owner_cfg.string()) + "</string>\n"
-      "    <string>" + xml_escape(pid_str) + "</string>\n"
-      "  </array>\n"
-      "  <key>RunAtLoad</key>\n"
-      "  <true/>\n"
-      "  <key>LaunchOnlyOnce</key>\n"
-      "  <true/>\n"
-      "</dict>\n"
-      "</plist>\n";
-
-    fs::create_directories(handoff_plist.parent_path(), ec);
-    if (!write_root_plist_atomic(handoff_plist, plist_xml)) {
-      return;
-    }
-    ::chmod(handoff_plist.c_str(), 0600);
-    (void) run({"/bin/launchctl", "bootout", "system/" + std::string {handoff_label}});
-    (void) run({"/bin/launchctl", "bootstrap", "system", handoff_plist.string()});
-  }
-
-  int run_aqua_handoff_helper(int argc, char *argv[]) {
-    if (argc < 5 || std::string_view {argv[1]} != aqua_handoff_arg || geteuid() != 0) {
-      return 2;
-    }
-    std::signal(SIGTERM, [](int) { _exit(0); });
-    std::signal(SIGINT, [](int) { _exit(0); });
-
-    const fs::path handoff_plist = fs::path {loginwindow_runtime_root} / "aqua-handoff.plist";
-    std::error_code ec;
-    fs::remove(handoff_plist, ec);
-
-    const long parsed_uid = std::strtol(argv[2], nullptr, 10);
-    const std::string owner_cfg_dir = argv[3];
-    const long parsed_pid = std::strtol(argv[4], nullptr, 10);
-    if (parsed_uid <= 0) {
-      return 2;
-    }
-    const uid_t owner_uid = static_cast<uid_t>(parsed_uid);
-    const pid_t prev_pid = static_cast<pid_t>(parsed_pid);
-
-    auto lock_held_at = [](const fs::path &lock_file) {
-      const int fd = ::open(lock_file.c_str(), O_RDONLY | O_CLOEXEC);
-      if (fd < 0) {
-        return false;
-      }
-      const bool held = (::flock(fd, LOCK_EX | LOCK_NB) != 0);
-      ::close(fd);
-      return held;
-    };
-
-    auto spawn_quiet = [](const std::vector<std::string> &args) -> pid_t {
-      std::vector<char *> c_argv;
-      c_argv.reserve(args.size() + 1);
-      for (const auto &a : args) {
-        c_argv.push_back(const_cast<char *>(a.c_str()));
-      }
-      c_argv.push_back(nullptr);
-
-      posix_spawn_file_actions_t actions;
-      posix_spawn_file_actions_init(&actions);
-      posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
-      posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, "/dev/null", O_WRONLY, 0);
-      posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
-
-      pid_t pid = -1;
-      const int rc = ::posix_spawn(&pid, c_argv[0], &actions, nullptr, c_argv.data(), *_NSGetEnviron());
-      posix_spawn_file_actions_destroy(&actions);
-      return (rc == 0) ? pid : -1;
-    };
-
-    auto run_quiet = [&spawn_quiet](const std::vector<std::string> &args) {
-      const pid_t pid = spawn_quiet(args);
-      if (pid < 0) {
-        return -1;
-      }
-      int status = 0;
-      while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
-      return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
-    };
-
-    // 1. Wait briefly for the LoginWindow Vibepollo process to exit.
-    if (prev_pid > 1) {
-      const auto pid_deadline = std::chrono::steady_clock::now() + 3s;
-      while (std::chrono::steady_clock::now() < pid_deadline) {
-        if (::kill(prev_pid, 0) != 0 && errno == ESRCH) {
-          break;
-        }
-        std::this_thread::sleep_for(15ms);
-      }
-    }
-
-    const std::string uid_str = std::to_string(owner_uid);
-    const std::string gui_domain = "gui/" + uid_str;
-    const std::string loginscreen_service = gui_domain + "/" + std::string {loginscreen_label};
-    const fs::path owner_lock = fs::path {owner_cfg_dir} / "vibepollo.lock";
-
-    // 2. Wait for the owner's Aqua LaunchAgent (or GUI domain) to appear (no-op on shutdown/reboot).
-    bool gui_ready = false;
-    bool service_ready = false;
-    std::chrono::steady_clock::time_point gui_first_seen {};
-    const auto gui_deadline = std::chrono::steady_clock::now() + 15s;
-    while (std::chrono::steady_clock::now() < gui_deadline) {
-      if (lock_held_at(owner_lock)) {
-        return 0;
-      }
-      if (run_quiet({"/bin/launchctl", "print", loginscreen_service}) == 0) {
-        gui_ready = true;
-        service_ready = true;
-        break;
-      }
-      if (!gui_ready && run_quiet({"/bin/launchctl", "print", gui_domain}) == 0) {
-        gui_ready = true;
-        gui_first_seen = std::chrono::steady_clock::now();
-      } else if (gui_ready && (std::chrono::steady_clock::now() - gui_first_seen) >= 400ms) {
-        break;
-      }
-      std::this_thread::sleep_for(25ms);
-    }
-    if (!gui_ready) {
-      return 0;
-    }
-
-    // Resolve `.app` bundle path for LaunchServices fallback (`open -gj`).
-    std::string bundle_path;
-    char executable[2048];
-    uint32_t exec_size = sizeof(executable);
-    if (_NSGetExecutablePath(executable, &exec_size) == 0) {
-      const fs::path canon_exec = fs::weakly_canonical(fs::path {executable}, ec);
-      const fs::path exe = (!ec && !canon_exec.empty()) ? canon_exec : fs::path {executable};
-      const fs::path bundle_dir = exe.parent_path().parent_path().parent_path();
-      if (bundle_dir.extension() == ".app" && fs::is_directory(bundle_dir, ec)) {
-        bundle_path = bundle_dir.string();
-      }
-    }
-
-    // 3. Fire `open -g -j` immediately (asynchronously) so LaunchServices spawns Vibepollo via
-    //    `launch job demand` even while `gui/<uid>` is in `on-demand-only mode` (which defers
-    //    `launchctl kickstart` until TAL finishes), and keep `kickstart` as a backup retry.
-    pid_t open_pid = -1;
-    auto reap_open = [&open_pid]() {
-      if (open_pid > 0) {
-        int status = 0;
-        if (::waitpid(open_pid, &status, WNOHANG) == open_pid) {
-          open_pid = -1;
-        }
-      }
-    };
-
-    const auto wake_start = std::chrono::steady_clock::now();
-    const auto wake_deadline = wake_start + 10s;
-    auto next_kickstart = wake_start + 1500ms;
-    bool open_launched = false;
-
-    while (std::chrono::steady_clock::now() < wake_deadline) {
-      reap_open();
-      if (lock_held_at(owner_lock)) {
-        break;
-      }
-      const auto now = std::chrono::steady_clock::now();
-      if (!open_launched && !bundle_path.empty()) {
-        open_pid = spawn_quiet({"/bin/launchctl", "asuser", uid_str, "/usr/bin/open", "-g", "-j", bundle_path});
-        open_launched = true;
-      }
-      if (service_ready && now >= next_kickstart) {
-        (void) run_quiet({"/bin/launchctl", "kickstart", loginscreen_service});
-        next_kickstart = now + 1000ms;
-      }
-      std::this_thread::sleep_for(25ms);
-    }
-
-    // Avoid leaving an unawaited `open` child if we finished early (launchd reaps orphans on exit,
-    // and we don't want launchd to signal `open` mid-IPC while `open_pid` is still active unless
-    // Vibepollo is already running and holding `owner_lock`).
-    if (open_pid > 0 && !lock_held_at(owner_lock)) {
-      const auto drain_deadline = std::chrono::steady_clock::now() + 2s;
-      while (open_pid > 0 && std::chrono::steady_clock::now() < drain_deadline) {
-        reap_open();
-        if (lock_held_at(owner_lock)) {
-          break;
-        }
-        std::this_thread::sleep_for(50ms);
-      }
-    }
-    return 0;
   }
 
   bool is_login_agent() {
@@ -2725,26 +2473,6 @@ namespace platf {
 
     // https://github.com/apple/darwin-libpthread/blob/main/include/sys/qos.h
     pthread_set_qos_class_self_np(mac_priority, 0);
-
-    if (priority == thread_priority_e::critical) {
-      mach_timebase_info_data_t tb {};
-      if (mach_timebase_info(&tb) == KERN_SUCCESS && tb.numer > 0) {
-        const auto ns_to_abs = [&](std::uint64_t ns) -> std::uint32_t {
-          return static_cast<std::uint32_t>((ns * tb.denom) / tb.numer);
-        };
-        thread_time_constraint_policy_data_t policy {};
-        policy.period = ns_to_abs(8'333'333);       // 120 Hz cadence (8.33 ms)
-        policy.computation = ns_to_abs(5'000'000);  // 5.0 ms RT compute budget (prevents mid-frame demotion)
-        policy.constraint = ns_to_abs(8'000'000);   // 8.0 ms deadline within one 120 Hz VSync
-        policy.preemptible = TRUE;
-        thread_policy_set(
-          pthread_mach_thread_np(pthread_self()),
-          THREAD_TIME_CONSTRAINT_POLICY,
-          reinterpret_cast<thread_policy_t>(&policy),
-          THREAD_TIME_CONSTRAINT_POLICY_COUNT
-        );
-      }
-    }
   }
 
   void set_thread_name(std::string_view name) {
@@ -2898,11 +2626,10 @@ namespace platf {
     ssize_t sendmsg_x(int s, const struct msghdr_x *msgp, u_int cnt, int flags);
   }
 
-  // On multi-homed Macs where wired `en0` (e.g. 192.168.1.209) and Wi-Fi `en1` (e.g. 192.168.1.214)
-  // share the same IPv4 subnet on a wildcard `0.0.0.0` UDP socket, passing `ipi_ifindex = 0` in
-  // `IP_PKTINFO` lets XNU's unscoped route lookup pick `en1` (when `en1` has a lower link index
-  // than `en0`), transmitting 100% of 120fps RTP packets out of the Mac's Wi-Fi radio instead of
-  // wired Ethernet! Resolve and pin the exact outbound `ifindex` matching `src_addr` (preferring `en0`).
+  // On multi-homed Macs where multiple interfaces share an IPv4 subnet on a wildcard `0.0.0.0`
+  // UDP socket, passing `ipi_ifindex = 0` in `IP_PKTINFO` lets XNU's unscoped route lookup pick
+  // a different interface than the socket's source IP. Pin `ipi_ifindex` to the exact interface
+  // owning `src_addr`.
   unsigned int resolve_ipv4_outbound_ifindex(in_addr_t src_addr) {
     if (src_addr == 0) {
       return 0;
@@ -2922,21 +2649,14 @@ namespace platf {
       last_refresh = now;
       ifaddrs *ifaddr = nullptr;
       if (getifaddrs(&ifaddr) == 0 && ifaddr) {
-        // Insert `en0` first if multiple interfaces ever alias.
-        for (int pass = 0; pass < 2; ++pass) {
-          for (auto *ifa = ifaddr; ifa != nullptr; ifa = ifa->ifa_next) {
-            if (!ifa->ifa_addr || !ifa->ifa_name || !(ifa->ifa_flags & IFF_UP) || ifa->ifa_addr->sa_family != AF_INET) {
-              continue;
-            }
-            const bool is_en0 = (std::strcmp(ifa->ifa_name, "en0") == 0);
-            if ((pass == 0) != is_en0) {
-              continue;
-            }
-            const in_addr_t a = reinterpret_cast<const sockaddr_in *>(ifa->ifa_addr)->sin_addr.s_addr;
-            const unsigned int idx = if_nametoindex(ifa->ifa_name);
-            if (a != 0 && idx != 0) {
-              entries.push_back({a, idx});
-            }
+        for (auto *ifa = ifaddr; ifa != nullptr; ifa = ifa->ifa_next) {
+          if (!ifa->ifa_addr || !ifa->ifa_name || !(ifa->ifa_flags & IFF_UP) || ifa->ifa_addr->sa_family != AF_INET) {
+            continue;
+          }
+          const in_addr_t a = reinterpret_cast<const sockaddr_in *>(ifa->ifa_addr)->sin_addr.s_addr;
+          const unsigned int idx = if_nametoindex(ifa->ifa_name);
+          if (a != 0 && idx != 0) {
+            entries.push_back({a, idx});
           }
         }
         freeifaddrs(ifaddr);

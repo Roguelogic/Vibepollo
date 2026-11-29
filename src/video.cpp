@@ -5046,6 +5046,27 @@ namespace video {
     bool prev_was_real_capture = false;
     std::uint32_t consecutive_static_frames = 0;
 
+    // Wake idle capture waits immediately when an IDR or RFI recovery request arrives
+    // so 4 fps static pacing never adds up to 250 ms of recovery delay or emits a stale P-frame first.
+    auto recovery_waker_alive = std::make_shared<std::atomic_bool>(true);
+    auto recovery_waker_guard = util::fail_guard([recovery_waker_alive] {
+      recovery_waker_alive->store(false, std::memory_order_release);
+    });
+    auto make_recovery_waker = [recovery_waker_alive, images_weak = std::weak_ptr<img_event_t::element_type>(images)]() {
+      return [recovery_waker_alive, images_weak]() -> bool {
+        if (!recovery_waker_alive->load(std::memory_order_acquire)) {
+          return false;
+        }
+        if (auto q = images_weak.lock()) {
+          q->notify_waiters();
+          return true;
+        }
+        return false;
+      };
+    };
+    idr_events->subscribe(make_recovery_waker());
+    invalidate_ref_frames_events->subscribe(make_recovery_waker());
+
     while (true) {
       raise_touch_port_if_geometry_changed(touch_port_event, disp.get(), config);
       if (auto now = std::chrono::steady_clock::now(); now - loop_stats.last_log >= 10s) {
@@ -5213,7 +5234,9 @@ namespace video {
           image_wait_budget = std::min(image_wait_budget, remaining_tail_budget);
         }
 
-        auto img = images->pop(image_wait_budget);
+        auto img = images->pop(image_wait_budget, [&] {
+          return idr_events->peek() || invalidate_ref_frames_events->peek();
+        });
         raise_touch_port_if_geometry_changed(touch_port_event, disp.get(), config);
         // Completion can race the pre-wait drain, including when capture and
         // output become ready together. Send the older packet before acquiring
@@ -5304,6 +5327,11 @@ namespace video {
         } else if (!images->running()) {
           break;
         } else {
+          if (idr_events->peek() || invalidate_ref_frames_events->peek()) {
+            // Woken early by a recovery request during idle wait: skip emitting a stale
+            // duplicate P-frame so the top of the loop services the IDR/RFI immediately.
+            continue;
+          }
           prev_was_real_capture = false;
           if (images->peek()) {
             // A fresh frame arrived right as the minimum-FPS wait expired; pop it on the

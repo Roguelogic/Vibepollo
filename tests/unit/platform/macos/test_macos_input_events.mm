@@ -29,7 +29,7 @@ TEST(MacosInputEvents, PalmRejectionBlocksFingerWhilePencilActiveAndExpiresSafel
   tracker.note_pen_leave(t1 + 50ms);
   // Within 80ms post_leave_cooldown -> still rejected.
   EXPECT_TRUE(tracker.should_reject_touch(true, 2, t1 + 100ms));
-  // Past 80ms post_leave_cooldown (e.g. +140ms after t1, which is +90ms after leave) -> must NOT be shadowed by 180ms post_pen_cooldown!
+  // Past 80ms post_leave_cooldown (+90ms after leave) -> touch resumes cleanly.
   EXPECT_FALSE(tracker.should_reject_touch(true, 2, t1 + 150ms));
 
   // cf_ref_t self-reset guard must not release the live CFTypeRef.

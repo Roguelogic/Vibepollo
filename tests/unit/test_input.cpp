@@ -202,7 +202,7 @@ TEST(VoidLinkPencilConsistency, RollProbeAndModeAndHdHookFilterBehaveConsistentl
   // Follow Client ("auto") enables Drawing Tablet for VoidLink Stylus packets while keeping
   // Scroll & Tap for legacy Moonlight pen packets; explicit host overrides win.
   EXPECT_TRUE(input::voidlink::resolve_pencil_draw_mode("auto", true));
-  EXPECT_FALSE(input::voidlink::resolve_pencil_draw_mode("auto", false));
+  EXPECT_TRUE(input::voidlink::resolve_pencil_draw_mode("auto", false));
   EXPECT_FALSE(input::voidlink::resolve_pencil_draw_mode("scroll", true));
   EXPECT_TRUE(input::voidlink::resolve_pencil_draw_mode("draw", false));
 

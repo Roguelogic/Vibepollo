@@ -186,6 +186,44 @@ namespace safe {
       return val;
     }
 
+    // Wake timed consumers (e.g. when a separate control event requires breaking out of an idle wait).
+    void notify_waiters() {
+      std::lock_guard lg {_lock};
+      _cv.notify_all();
+    }
+
+    // pop and view should not be used interchangeably.
+    // Returns early with an empty status when `wake_early()` becomes true and no value is queued.
+    template<typename Rep, typename Period, typename Predicate>
+    status_t pop(std::chrono::duration<Rep, Period> delay, Predicate &&wake_early) {
+      std::unique_lock ul {_lock, std::defer_lock};
+      if (delay <= decltype(delay)::zero()) {
+        if (!peek() || !ul.try_lock()) {
+          return util::false_v<status_t>;
+        }
+      } else {
+        ul.lock();
+      }
+
+      if (!_poll_state.running()) {
+        return util::false_v<status_t>;
+      }
+      if (!_status) {
+        if (delay <= decltype(delay)::zero() || wake_early() ||
+            !_cv.wait_for(ul, delay, [&] {
+              return (bool) _status || !_poll_state.running() || wake_early();
+            }) ||
+            !_poll_state.running() || !_status) {
+          return util::false_v<status_t>;
+        }
+      }
+
+      auto val = std::move(_status);
+      _status = util::false_v<status_t>;
+      _poll_state.set_ready(false);
+      return val;
+    }
+
     // pop and view should not be used interchangeably
     status_t view() {
       std::unique_lock ul {_lock};

@@ -778,7 +778,7 @@ namespace rtsp_stream {
         return -1;
       }
 
-      const auto deadline = std::chrono::steady_clock::now() + 35s;
+      const auto deadline = std::chrono::steady_clock::now() + 5s;
       auto shutdown_event = mail::man ? mail::man->event<bool>(mail::shutdown) : nullptr;
       bool logged_wait = false;
       while (true) {

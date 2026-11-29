@@ -50,11 +50,6 @@
 #ifdef _WIN32
   #include "platform/windows/hotkey_manager.h"
 #endif
-#ifdef __APPLE__
-  #include <arpa/inet.h>
-  #include <ifaddrs.h>
-  #include <net/if.h>
-#endif
 #include "display_device.h"
 #include "display_helper_integration.h"
 #include "file_handler.h"
@@ -4517,56 +4512,11 @@ namespace nvhttp {
       // always be an IPv4 address. If we return that same IPv6 address here, it will clobber the
       // stored LAN IPv4 address. To avoid this, we need to return an IPv4 address in this field
       // when we get a request over IPv6.
-      const auto preferred_local = [&]() -> boost::asio::ip::address {
-        auto addr = local_endpoint.address();
-#ifdef __APPLE__
-        if (config::sunshine.bind_address.empty()) {
-          ifaddrs *ifaddr = nullptr;
-          if (getifaddrs(&ifaddr) == 0 && ifaddr) {
-            bool has_en0 = false, en1_same_subnet = false;
-            uint32_t en0_addr_net = 0, en0_mask = 0, en1_addr_net = 0;
-            boost::asio::ip::address_v4 en0_v4;
-            for (auto *ifa = ifaddr; ifa != nullptr; ifa = ifa->ifa_next) {
-              if (!ifa->ifa_addr || !ifa->ifa_netmask || !ifa->ifa_name || !(ifa->ifa_flags & IFF_UP) || ifa->ifa_addr->sa_family != AF_INET) {
-                continue;
-              }
-              const uint32_t a = reinterpret_cast<const sockaddr_in *>(ifa->ifa_addr)->sin_addr.s_addr;
-              const uint32_t m = reinterpret_cast<const sockaddr_in *>(ifa->ifa_netmask)->sin_addr.s_addr;
-              if (std::strcmp(ifa->ifa_name, "en0") == 0 && a != 0) {
-                has_en0 = true;
-                en0_addr_net = a;
-                en0_mask = m;
-                en0_v4 = boost::asio::ip::address_v4(ntohl(a));
-              } else if (std::strcmp(ifa->ifa_name, "en1") == 0 && a != 0) {
-                en1_addr_net = a;
-              }
-            }
-            if (has_en0 && en1_addr_net != 0 && (en1_addr_net & en0_mask) == (en0_addr_net & en0_mask)) {
-              en1_same_subnet = true;
-            }
-            freeifaddrs(ifaddr);
-            if (en1_same_subnet) {
-              if (addr.is_v4() && htonl(addr.to_v4().to_uint()) == en1_addr_net) {
-                return en0_v4;
-              }
-              if (addr.is_v6() && addr.to_v6().is_v4_mapped() &&
-                  htonl(boost::asio::ip::make_address_v4(boost::asio::ip::v4_mapped, addr.to_v6()).to_uint()) == en1_addr_net) {
-                return en0_v4;
-              }
-              if (addr.is_v6() && addr.to_v6().is_link_local()) {
-                return en0_v4;
-              }
-            }
-          }
-        }
-#endif
-        return addr;
-      }();
-
-      if (preferred_local.is_v6() && !preferred_local.to_v6().is_v4_mapped()) {
+      const auto local_addr = local_endpoint.address();
+      if (local_addr.is_v6() && !local_addr.to_v6().is_v4_mapped()) {
         tree.put("root.LocalIP", "127.0.0.1");
       } else {
-        tree.put("root.LocalIP", net::addr_to_normalized_string(preferred_local));
+        tree.put("root.LocalIP", net::addr_to_normalized_string(local_addr));
       }
 
 #ifdef _WIN32
@@ -4674,11 +4624,7 @@ namespace nvhttp {
       headers.emplace("Cache-Control", "no-store, no-cache, must-revalidate");
       headers.emplace("Pragma", "no-cache");
       response->write(SimpleWeb::StatusCode::success_ok, data.str(), headers);
-#ifdef __APPLE__
-      response->close_connection_after_response = !platf::is_loginwindow_session();
-#else
       response->close_connection_after_response = true;
-#endif
     }
 
     bool get_client_prefer_10bit_sdr(const std::string &uuid) {
@@ -4863,11 +4809,7 @@ namespace nvhttp {
         headers.emplace("Cache-Control", "no-store, no-cache, must-revalidate");
         headers.emplace("Pragma", "no-cache");
         response->write(SimpleWeb::StatusCode::success_ok, data.str(), headers);
-#ifdef __APPLE__
-        response->close_connection_after_response = !platf::is_loginwindow_session();
-#else
         response->close_connection_after_response = true;
-#endif
       });
 
       auto &apps = tree.add_child("root", pt::ptree {});
@@ -5098,11 +5040,7 @@ namespace nvhttp {
 
         pt::write_xml(data, tree);
         response->write(data.str());
-#ifdef __APPLE__
-        response->close_connection_after_response = !platf::is_loginwindow_session();
-#else
         response->close_connection_after_response = true;
-#endif
 
         if (revert_display_configuration) {
           display_helper_integration::revert();
@@ -5628,37 +5566,11 @@ launch_session->exact_target_hold.reset();
           std::format(
             "{}{}:{}",
             launch_session->rtsp_url_scheme,
-            net::addr_to_url_escaped_string([&]() -> boost::asio::ip::address {
-              if (launch_session->direct_usb_video) {
-                return boost::asio::ip::address_v4::loopback();
-              }
-              auto addr = request->local_endpoint().address();
-#ifdef __APPLE__
-              if (config::sunshine.bind_address.empty()) {
-                ifaddrs *ifaddr = nullptr;
-                if (getifaddrs(&ifaddr) == 0 && ifaddr) {
-                  bool has_en0 = false;
-                  uint32_t en0_a = 0, en0_m = 0, en1_a = 0;
-                  for (auto *ifa = ifaddr; ifa != nullptr; ifa = ifa->ifa_next) {
-                    if (!ifa->ifa_addr || !ifa->ifa_netmask || !ifa->ifa_name || !(ifa->ifa_flags & IFF_UP) || ifa->ifa_addr->sa_family != AF_INET) continue;
-                    const uint32_t a = reinterpret_cast<const sockaddr_in *>(ifa->ifa_addr)->sin_addr.s_addr;
-                    const uint32_t m = reinterpret_cast<const sockaddr_in *>(ifa->ifa_netmask)->sin_addr.s_addr;
-                    if (std::strcmp(ifa->ifa_name, "en0") == 0 && a != 0) { has_en0 = true; en0_a = a; en0_m = m; }
-                    else if (std::strcmp(ifa->ifa_name, "en1") == 0 && a != 0) { en1_a = a; }
-                  }
-                  freeifaddrs(ifaddr);
-                  if (has_en0 && en1_a != 0 && (en1_a & en0_m) == (en0_a & en0_m)) {
-                    const uint32_t v4_net = addr.is_v4() ? htonl(addr.to_v4().to_uint()) :
-                                            (addr.is_v6() && addr.to_v6().is_v4_mapped() ? htonl(boost::asio::ip::make_address_v4(boost::asio::ip::v4_mapped, addr.to_v6()).to_uint()) : 0);
-                    if (v4_net == en1_a || (addr.is_v6() && addr.to_v6().is_link_local())) {
-                      return boost::asio::ip::address {boost::asio::ip::address_v4(ntohl(en0_a))};
-                    }
-                  }
-                }
-              }
-#endif
-              return addr;
-            }()),
+            net::addr_to_url_escaped_string(
+              launch_session->direct_usb_video ?
+                boost::asio::ip::address {boost::asio::ip::address_v4::loopback()} :
+                request->local_endpoint().address()
+            ),
             static_cast<int>(net::map_port(rtsp_stream::runtime_rtsp_setup_port_offset()))
           )
         );
@@ -5669,10 +5581,9 @@ launch_session->exact_target_hold.reset();
       auto requested_app = proc::proc.resolve_app(appid_str, appuuid_str);
 #ifdef __APPLE__
       const bool loginwindow_desktop = platf::is_loginwindow_session();
-      if (!requested_app && (loginwindow_desktop || current_appid <= 0) &&
+      if (!requested_app && loginwindow_desktop &&
           appuuid_str != TERMINATE_APP_UUID && appuuid_str != REMOTE_INPUT_UUID) {
-        // Map stale cached Desktop tiles (e.g. from an earlier pre-login session or client shortcut)
-        // directly to the configured commandless Desktop entry so connection succeeds immediately.
+        // In pre-login LoginWindow mode, map cached client tiles directly to the commandless Desktop entry.
         requested_app = find_macos_desktop_app_fallback();
         if (requested_app) {
           BOOST_LOG(info) << "Mapped unrecognized client tile launch directly to macOS Desktop app."sv;
@@ -6236,37 +6147,11 @@ launch_session->exact_target_hold.reset();
         std::format(
           "{}{}:{}",
           launch_session->rtsp_url_scheme,
-          net::addr_to_url_escaped_string([&]() -> boost::asio::ip::address {
-            if (launch_session->direct_usb_video) {
-              return boost::asio::ip::address_v4::loopback();
-            }
-            auto addr = request->local_endpoint().address();
-#ifdef __APPLE__
-            if (config::sunshine.bind_address.empty()) {
-              ifaddrs *ifaddr = nullptr;
-              if (getifaddrs(&ifaddr) == 0 && ifaddr) {
-                bool has_en0 = false;
-                uint32_t en0_a = 0, en0_m = 0, en1_a = 0;
-                for (auto *ifa = ifaddr; ifa != nullptr; ifa = ifa->ifa_next) {
-                  if (!ifa->ifa_addr || !ifa->ifa_netmask || !ifa->ifa_name || !(ifa->ifa_flags & IFF_UP) || ifa->ifa_addr->sa_family != AF_INET) continue;
-                  const uint32_t a = reinterpret_cast<const sockaddr_in *>(ifa->ifa_addr)->sin_addr.s_addr;
-                  const uint32_t m = reinterpret_cast<const sockaddr_in *>(ifa->ifa_netmask)->sin_addr.s_addr;
-                  if (std::strcmp(ifa->ifa_name, "en0") == 0 && a != 0) { has_en0 = true; en0_a = a; en0_m = m; }
-                  else if (std::strcmp(ifa->ifa_name, "en1") == 0 && a != 0) { en1_a = a; }
-                }
-                freeifaddrs(ifaddr);
-                if (has_en0 && en1_a != 0 && (en1_a & en0_m) == (en0_a & en0_m)) {
-                  const uint32_t v4_net = addr.is_v4() ? htonl(addr.to_v4().to_uint()) :
-                                          (addr.is_v6() && addr.to_v6().is_v4_mapped() ? htonl(boost::asio::ip::make_address_v4(boost::asio::ip::v4_mapped, addr.to_v6()).to_uint()) : 0);
-                  if (v4_net == en1_a || (addr.is_v6() && addr.to_v6().is_link_local())) {
-                    return boost::asio::ip::address {boost::asio::ip::address_v4(ntohl(en0_a))};
-                  }
-                }
-              }
-            }
-#endif
-            return addr;
-          }()),
+          net::addr_to_url_escaped_string(
+            launch_session->direct_usb_video ?
+              boost::asio::ip::address {boost::asio::ip::address_v4::loopback()} :
+              request->local_endpoint().address()
+          ),
           static_cast<int>(net::map_port(rtsp_stream::runtime_rtsp_setup_port_offset()))
         )
       );
@@ -6352,11 +6237,7 @@ launch_session->exact_target_hold.reset();
                         << "; server response write call starting.";
       }
       response->write(response_body);
-#ifdef __APPLE__
-      response->close_connection_after_response = !platf::is_loginwindow_session();
-#else
       response->close_connection_after_response = true;
-#endif
       if (trace_id != 0) {
         BOOST_LOG(info) << "NVHTTP Resume trace #" << trace_id
                         << " server response write call returned; client receipt is not implied.";
@@ -6390,17 +6271,32 @@ launch_session->exact_target_hold.reset();
     // stale /resume run the whole resume path for an app that no longer exists.
     if (current_appid <= 0) {
 #ifdef __APPLE__
-      if (platf::is_loginwindow_session() || has_client_perm(verified_client, PERM::launch)) {
+      if (platf::is_loginwindow_session()) {
         if (const auto desktop_app = find_macos_desktop_app_fallback()) {
           g.disable();
-          std::string rebuilt_qs = "appid=" + desktop_app->id + "&localAudioPlayMode=0";
+          std::string rebuilt_qs = "appid=" + desktop_app->id;
           if (!desktop_app->uuid.empty()) {
             rebuilt_qs += "&appuuid=" + desktop_app->uuid;
           }
-          for (const auto &[k, v] : request->parse_query_string()) {
-            if (k != "appid" && k != "appuuid" && k != "localAudioPlayMode") {
-              rebuilt_qs += "&" + k + "=" + v;
+          bool has_local_audio = false;
+          std::size_t pos = 0;
+          while (pos <= request->query_string.size()) {
+            const auto amp = request->query_string.find('&', pos);
+            const auto seg = request->query_string.substr(pos, amp == std::string::npos ? amp : amp - pos);
+            if (!seg.empty() && !seg.starts_with("appid=") && !seg.starts_with("appuuid=")) {
+              if (seg.starts_with("localAudioPlayMode=")) {
+                has_local_audio = true;
+              }
+              rebuilt_qs += '&';
+              rebuilt_qs += seg;
             }
+            if (amp == std::string::npos) {
+              break;
+            }
+            pos = amp + 1;
+          }
+          if (!has_local_audio) {
+            rebuilt_qs += "&localAudioPlayMode=0";
           }
           request->query_string = std::move(rebuilt_qs);
           launch(host_audio, std::move(response), std::move(request), current_appid, trace_id, true);
@@ -7021,37 +6917,11 @@ launch_session->exact_target_hold.reset();
       std::format(
         "{}{}:{}",
         launch_session->rtsp_url_scheme,
-        net::addr_to_url_escaped_string([&]() -> boost::asio::ip::address {
-          if (launch_session->direct_usb_video) {
-            return boost::asio::ip::address_v4::loopback();
-          }
-          auto addr = request->local_endpoint().address();
-#ifdef __APPLE__
-          if (config::sunshine.bind_address.empty()) {
-            ifaddrs *ifaddr = nullptr;
-            if (getifaddrs(&ifaddr) == 0 && ifaddr) {
-              bool has_en0 = false;
-              uint32_t en0_a = 0, en0_m = 0, en1_a = 0;
-              for (auto *ifa = ifaddr; ifa != nullptr; ifa = ifa->ifa_next) {
-                if (!ifa->ifa_addr || !ifa->ifa_netmask || !ifa->ifa_name || !(ifa->ifa_flags & IFF_UP) || ifa->ifa_addr->sa_family != AF_INET) continue;
-                const uint32_t a = reinterpret_cast<const sockaddr_in *>(ifa->ifa_addr)->sin_addr.s_addr;
-                const uint32_t m = reinterpret_cast<const sockaddr_in *>(ifa->ifa_netmask)->sin_addr.s_addr;
-                if (std::strcmp(ifa->ifa_name, "en0") == 0 && a != 0) { has_en0 = true; en0_a = a; en0_m = m; }
-                else if (std::strcmp(ifa->ifa_name, "en1") == 0 && a != 0) { en1_a = a; }
-              }
-              freeifaddrs(ifaddr);
-              if (has_en0 && en1_a != 0 && (en1_a & en0_m) == (en0_a & en0_m)) {
-                const uint32_t v4_net = addr.is_v4() ? htonl(addr.to_v4().to_uint()) :
-                                        (addr.is_v6() && addr.to_v6().is_v4_mapped() ? htonl(boost::asio::ip::make_address_v4(boost::asio::ip::v4_mapped, addr.to_v6()).to_uint()) : 0);
-                if (v4_net == en1_a || (addr.is_v6() && addr.to_v6().is_link_local())) {
-                  return boost::asio::ip::address {boost::asio::ip::address_v4(ntohl(en0_a))};
-                }
-              }
-            }
-          }
-#endif
-          return addr;
-        }()),
+        net::addr_to_url_escaped_string(
+          launch_session->direct_usb_video ?
+            boost::asio::ip::address {boost::asio::ip::address_v4::loopback()} :
+            request->local_endpoint().address()
+        ),
         static_cast<int>(net::map_port(rtsp_stream::runtime_rtsp_setup_port_offset()))
       )
     );
@@ -8037,36 +7907,6 @@ launch_session->exact_target_hold.reset();
       try {
         std::string name = "nvhttp::" + std::to_string(http_server->config.port);
         platf::set_thread_name(name);
-        {
-          boost::system::error_code probe_ec;
-          const auto bind_addr = boost::asio::ip::make_address(http_server->config.address, probe_ec);
-          if (!probe_ec) {
-            boost::asio::io_context probe_io;
-            const auto deadline = std::chrono::steady_clock::now() + 35s;
-            bool logged_wait = false;
-            while (!shutdown_event->peek()) {
-              boost::asio::ip::tcp::acceptor probe_acc {probe_io};
-              probe_acc.open(net::tcp_protocol_for_address(bind_addr), probe_ec);
-              if (!probe_ec) {
-                probe_acc.set_option(boost::asio::socket_base::reuse_address {true}, probe_ec);
-              }
-              if (!probe_ec) {
-                probe_acc.bind(boost::asio::ip::tcp::endpoint {bind_addr, http_server->config.port}, probe_ec);
-              }
-              boost::system::error_code close_ec;
-              probe_acc.close(close_ec);
-              if (probe_ec != boost::asio::error::address_in_use ||
-                  std::chrono::steady_clock::now() >= deadline) {
-                break;
-              }
-              if (!logged_wait) {
-                logged_wait = true;
-                BOOST_LOG(info) << "Waiting for HTTP port ["sv << http_server->config.port << "] to finish releasing..."sv;
-              }
-              std::this_thread::sleep_for(200ms);
-            }
-          }
-        }
         http_server->start();
       } catch (boost::system::system_error &err) {
         // It's possible the exception gets thrown after calling http_server->stop() from a different thread

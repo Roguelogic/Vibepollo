@@ -87,7 +87,6 @@ namespace platf::macos_input_policy {
     using clock_t = std::chrono::steady_clock;
     using time_point_t = clock_t::time_point;
 
-    static constexpr auto post_pen_cooldown = std::chrono::milliseconds(180);
     static constexpr auto post_leave_cooldown = std::chrono::milliseconds(80);
     static constexpr auto hover_silence_timeout = std::chrono::milliseconds(350);
     static constexpr auto tip_silence_timeout = std::chrono::milliseconds(2000);
@@ -132,9 +131,6 @@ namespace platf::macos_input_policy {
         tip_down_ = false;
       }
 
-      if (has_event_time_ && (now - last_event_time_) <= post_pen_cooldown) {
-        return true;
-      }
       if (has_leave_time_ && (now - last_leave_time_) <= post_leave_cooldown) {
         return true;
       }

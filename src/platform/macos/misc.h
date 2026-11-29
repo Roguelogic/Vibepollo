@@ -120,7 +120,6 @@ namespace platf {
 
   inline constexpr std::string_view install_loginscreen_agent_arg = "--macos-install-loginscreen-agent";
   inline constexpr std::string_view remove_loginscreen_agent_arg = "--macos-remove-loginscreen-agent";
-  inline constexpr std::string_view aqua_handoff_arg = "--macos-aqua-handoff";
   inline constexpr std::string_view install_update_arg = "--macos-install-update";
   inline constexpr std::string_view finish_update_arg = "--macos-finish-update";
 
@@ -146,25 +145,6 @@ namespace platf {
    *        to finish releasing its lock and listening ports before binding in the user session.
    */
   void wait_for_loginwindow_handoff(std::uint16_t base_port, std::chrono::milliseconds timeout = std::chrono::seconds {5});
-
-  /**
-   * @brief Abort any open accepted TCP client sockets with `SO_LINGER {1, 0}` right before
-   *        `LoginWindow` exits so root-owned HTTP keep-alive sockets leave zero `TIME_WAIT` PCBs.
-   */
-  void abort_open_loginwindow_tcp_clients();
-
-  /**
-   * @brief Bootstrap a one-shot `system` domain handoff job right before `LoginWindow` exits so
-   *        the incoming `Aqua` session launches Vibepollo immediately (~0.5s) instead of waiting
-   *        up to 60s for `launchd` `on-demand-only mode` / TAL relaunch completion.
-   */
-  void spawn_loginwindow_aqua_handoff();
-
-  /**
-   * @brief Privileged one-shot helper that wakes the owner's `Aqua` Vibepollo instance as soon as
-   *        `gui/<uid>` comes online after login.
-   */
-  int run_aqua_handoff_helper(int argc, char *argv[]);
 
   /**
    * @brief Whether the system-wide `/Library/LaunchAgents` agent (`Aqua` + `LoginWindow`) is installed.

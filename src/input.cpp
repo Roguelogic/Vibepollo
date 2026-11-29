@@ -299,9 +299,6 @@ namespace input {
     std::atomic_bool input_queue_task_scheduled;
     // Protected by input_queue_lock; set when touch_port_event publishes a newer generation.
     bool geometry_refresh_pending = false;
-    // Protected by input_queue_lock; tracks fast-path execution on controlBroadcast so reset() never tears down client_context concurrently.
-    bool inline_worker_active = false;
-    bool reset_cleanup_pending = false;
     // Protected by input_queue_lock; reset permanently closes this context.
     bool input_closed = false;
 
@@ -2454,103 +2451,17 @@ namespace input {
           return;
       }
     }
-    const bool fast_inline_eligible = (packet->magic == MOUSE_MOVE_REL_MAGIC_GEN5 ||
-                                       packet->magic == MOUSE_MOVE_ABS_MAGIC ||
-                                       packet->magic == SCROLL_MAGIC_GEN5 ||
-                                       packet->magic == SS_HSCROLL_MAGIC ||
-                                       packet->magic == input::voidlink::mac_magnify_magic ||
-                                       packet->magic == input::voidlink::mac_rotate_magic ||
-                                       packet->magic == SS_PEN_MAGIC ||
-                                       packet->magic == input::voidlink::pen_barrel_roll_magic ||
-                                       packet->magic == input::voidlink::apple_pencil_side_button_magic ||
-                                       packet->magic == SS_TOUCH_MAGIC);
-    bool run_inline = false;
     {
       std::lock_guard<std::mutex> lg(input->input_queue_lock);
       if (input->input_closed) {
         return;
       }
-      if (fast_inline_eligible &&
-          input->input_queue.empty() &&
-          !input->input_queue_task_scheduled.load(std::memory_order_relaxed)) {
-        // Direct real-time injection (GFN/Parsec-style): execute continuous pointer/scroll/pen/touch packets
-        // immediately on stream::controlBroadcast without a task_pool condition_variable hop.
-        input->input_queue_task_scheduled.store(true, std::memory_order_release);
-        input->inline_worker_active = true;
-        run_inline = true;
-      } else {
-        input->input_queue.push_back({
-          std::move(input_data),
-          input->guide_permission_state.load(std::memory_order_acquire),
-          (permission & crypto::PERM::input_controller) != crypto::PERM::_no,
-        });
-        schedule_input_task = geometry::request_serialized_worker_wake(input->input_queue_task_scheduled);
-      }
-    }
-    if (run_inline) {
-      if (packet->magic == MOUSE_MOVE_ABS_MAGIC ||
-          packet->magic == SS_PEN_MAGIC ||
-          packet->magic == input::voidlink::pen_barrel_roll_magic ||
-          packet->magic == input::voidlink::apple_pencil_side_button_magic ||
-          packet->magic == SS_TOUCH_MAGIC) {
-        refresh_input_geometry(input);
-      }
-      auto *payload = reinterpret_cast<PNV_INPUT_HEADER>(input_data.data());
-      input::print((void *) payload);
-      switch (packet->magic) {
-        case MOUSE_MOVE_REL_MAGIC_GEN5:
-          passthrough(input, reinterpret_cast<PNV_REL_MOUSE_MOVE_PACKET>(payload));
-          break;
-        case MOUSE_MOVE_ABS_MAGIC:
-          passthrough(input, reinterpret_cast<PNV_ABS_MOUSE_MOVE_PACKET>(payload));
-          break;
-        case SCROLL_MAGIC_GEN5:
-          passthrough(input, reinterpret_cast<PNV_SCROLL_PACKET>(payload));
-          break;
-        case SS_HSCROLL_MAGIC:
-          passthrough(input, reinterpret_cast<PSS_HSCROLL_PACKET>(payload));
-          break;
-        case input::voidlink::mac_magnify_magic:
-          passthrough(reinterpret_cast<input::voidlink::mac_trackpad_gesture_packet_t *>(payload), false);
-          break;
-        case input::voidlink::mac_rotate_magic:
-          passthrough(reinterpret_cast<input::voidlink::mac_trackpad_gesture_packet_t *>(payload), true);
-          break;
-        case SS_TOUCH_MAGIC:
-          passthrough(input, reinterpret_cast<PSS_TOUCH_PACKET>(payload));
-          break;
-        case SS_PEN_MAGIC:
-          passthrough(input, reinterpret_cast<PSS_PEN_PACKET>(payload));
-          break;
-        case input::voidlink::pen_barrel_roll_magic:
-          passthrough(input, reinterpret_cast<input::voidlink::pen_barrel_roll_packet_t *>(payload));
-          break;
-        case input::voidlink::apple_pencil_side_button_magic:
-          passthrough(input, reinterpret_cast<input::voidlink::pencil_side_button_packet_t *>(payload));
-          break;
-      }
-      bool handoff_remaining = false;
-      bool run_deferred_reset = false;
-      {
-        std::lock_guard<std::mutex> lg(input->input_queue_lock);
-        input->inline_worker_active = false;
-        if (input->reset_cleanup_pending) {
-          input->reset_cleanup_pending = false;
-          input->input_queue_task_scheduled.store(false, std::memory_order_release);
-          run_deferred_reset = true;
-        } else if ((input->input_queue.empty() && !input->geometry_refresh_pending) || input->input_closed) {
-          input->input_queue_task_scheduled.store(false, std::memory_order_release);
-        } else {
-          handoff_remaining = true;
-        }
-      }
-      if (handoff_remaining) {
-        task_pool.push(passthrough_next_message, input);
-      }
-      if (run_deferred_reset) {
-        task_pool.push(perform_reset_cleanup, input);
-      }
-      return;
+      input->input_queue.push_back({
+        std::move(input_data),
+        input->guide_permission_state.load(std::memory_order_acquire),
+        (permission & crypto::PERM::input_controller) != crypto::PERM::_no,
+      });
+      schedule_input_task = geometry::request_serialized_worker_wake(input->input_queue_task_scheduled);
     }
     if (schedule_input_task) {
       task_pool.push(passthrough_next_message, input);
@@ -2609,7 +2520,6 @@ namespace input {
     if (!input) {
       return;
     }
-    bool push_cleanup_now = false;
     {
       std::lock_guard<std::mutex> lg(input->input_queue_lock);
       if (input->input_closed) {
@@ -2617,18 +2527,11 @@ namespace input {
       }
       input->input_closed = true;
       input->input_queue.clear();
-      if (input->inline_worker_active) {
-        input->reset_cleanup_pending = true;
-      } else {
-        push_cleanup_now = true;
-      }
     }
 
     // Finish any in-flight packet on the single input worker, then release.
     // No producer may enqueue another press after the queue is sealed above.
-    if (push_cleanup_now) {
-      task_pool.push(perform_reset_cleanup, input);
-    }
+    task_pool.push(perform_reset_cleanup, input);
   }
 
   class deinit_t: public platf::deinit_t {

@@ -355,6 +355,9 @@ namespace platf {
     }
 
     void leave_pen_hover() {
+      if (!pen_hover_active) {
+        return;
+      }
       pen_hover_active = false;
       pen_hover_primary_down = false;
       macos_pen_hover_cursor_hide();
@@ -392,8 +395,6 @@ namespace platf {
       pen_last = location;
       pen_down_time = now;
       touch_scroll_origin = location;
-      scroll_remainder_x = 0;
-      scroll_remainder_y = 0;
     }
 
     void move_pen_scroll_contact(
@@ -406,9 +407,7 @@ namespace platf {
       pen_last = location;
 
       if (pen_scroll_mode_ == contact_mode_e::scrolling) {
-        scroll_remainder_x += delta_x;
-        scroll_remainder_y += delta_y;
-        scroll_by_remainder();
+        continuous_scroll_delta(macos_input, delta_y, delta_x, &touch_scroll_origin);
       } else if (pen_scroll_mode_ == contact_mode_e::dragging) {
         set_pen_tip_down(true);
         if (!have_location || location.x != last_location.x || location.y != last_location.y) {
@@ -425,9 +424,7 @@ namespace platf {
           post_mouse_event(kCGEventLeftMouseDragged, kCGMouseButtonLeft, location, 0);
         } else {
           pen_scroll_mode_ = contact_mode_e::scrolling;
-          scroll_remainder_x += location.x - pen_start.x;
-          scroll_remainder_y += location.y - pen_start.y;
-          scroll_by_remainder();
+          continuous_scroll_delta(macos_input, location.y - pen_start.y, location.x - pen_start.x, &touch_scroll_origin);
         }
       }
     }
@@ -486,14 +483,6 @@ namespace platf {
       post_mouse_event(kCGEventLeftMouseUp, kCGMouseButtonLeft, location, tap_count);
     }
 
-    void scroll_by_remainder() {
-      const double dx = scroll_remainder_x;
-      const double dy = scroll_remainder_y;
-      scroll_remainder_x = 0;
-      scroll_remainder_y = 0;
-      continuous_scroll_delta(macos_input, dy, dx, &touch_scroll_origin);
-    }
-
     void touch_release() {
       if (touch_mode_ == contact_mode_e::dragging) {
         post_mouse_event(kCGEventLeftMouseUp, kCGMouseButtonLeft, last_location, 1);
@@ -521,15 +510,9 @@ namespace platf {
     }
 
     bool use_pen_draw_mode() const noexcept {
-      switch (config::get_macos_pencil_mode()) {
-        case config::macos_pencil_mode_e::draw:
-          return true;
-        case config::macos_pencil_mode_e::scroll:
-          return false;
-        case config::macos_pencil_mode_e::follow_client:
-          return client_voidlink_pen;
-      }
-      return client_voidlink_pen;
+      // Standard pen packets (from any Moonlight/VoidLink client) default to Drawing Tablet mode;
+      // only an explicit host override ("scroll") routes pen packets to Scroll & Tap emulation.
+      return config::get_macos_pencil_mode() != config::macos_pencil_mode_e::scroll;
     }
 
     macos_input_t *macos_input;
@@ -562,7 +545,6 @@ namespace platf {
     std::chrono::steady_clock::time_point last_hover_post_time {};
 
     input::voidlink::roll_probe_t pen_roll_probe {};
-    bool client_voidlink_pen {};
     bool pen_eraser_latched {};
     bool pen_squeeze_primary_down {};
     bool pen_draw_saw_air_hover {};
@@ -578,8 +560,6 @@ namespace platf {
     bool two_finger_tap_candidate {};
     std::chrono::steady_clock::time_point two_finger_down_time {};
     macos_input_policy::palm_rejection_tracker_t palm_rejection {};
-    double scroll_remainder_x {};
-    double scroll_remainder_y {};
     int tap_count {1};
     CGPoint last_tap {};
     std::chrono::steady_clock::time_point last_tap_time {};
@@ -701,9 +681,6 @@ namespace platf {
   }
 
   void macos_client_input_t::pen_update(const touch_port_t &touch_port, const pen_input_t &pen) {
-    if (pen.voidlink_extended) {
-      client_voidlink_pen = true;
-    }
     if (pen.eventType == LI_TOUCH_EVENT_CANCEL_ALL) {
       pen_roll_probe.reset();
       pen_pressure_sanitizer.reset();
@@ -858,7 +835,6 @@ namespace platf {
   }
 
   void macos_client_input_t::pencil_side_button(const touch_port_t &touch_port, const pencil_side_button_input_t &btn) {
-    client_voidlink_pen = true;
     note_pen_activity_for_palm_rejection(std::chrono::steady_clock::now(), pen_down[PEN_TIP]);
     const auto location = clamp_to_display(stream_location(macos_input, touch_port, btn.x * touch_port.width, btn.y * touch_port.height));
 
@@ -962,8 +938,6 @@ namespace platf {
           touch_caught_momentum = was_fast_mom;
           touch_mode_ = contact_mode_e::undecided;
           touch_scroll_origin = location;
-          scroll_remainder_x = 0;
-          scroll_remainder_y = 0;
           two_finger_tap_candidate = false;
         } else if (touch_points.size() >= 2) {
           if (touch_mode_ == contact_mode_e::dragging) {
@@ -995,9 +969,7 @@ namespace platf {
 
         if (touch_mode_ == contact_mode_e::scrolling) {
           const auto fingers = static_cast<double>(std::max<std::size_t>(touch_points.size(), 1));
-          scroll_remainder_x += delta_x / fingers;
-          scroll_remainder_y += delta_y / fingers;
-          scroll_by_remainder();
+          continuous_scroll_delta(macos_input, delta_y / fingers, delta_x / fingers, &touch_scroll_origin);
         } else if (touch_mode_ == contact_mode_e::dragging) {
           if (!have_location || location.x != last_location.x || location.y != last_location.y) {
             post_mouse_event(kCGEventLeftMouseDragged, kCGMouseButtonLeft, location, 0);
@@ -1011,9 +983,12 @@ namespace platf {
             post_mouse_event(kCGEventLeftMouseDragged, kCGMouseButtonLeft, location, 0);
           } else {
             touch_mode_ = contact_mode_e::scrolling;
-            scroll_remainder_x += location.x - point->second.start.x;
-            scroll_remainder_y += location.y - point->second.start.y;
-            scroll_by_remainder();
+            continuous_scroll_delta(
+              macos_input,
+              location.y - point->second.start.y,
+              location.x - point->second.start.x,
+              &touch_scroll_origin
+            );
           }
         }
         break;

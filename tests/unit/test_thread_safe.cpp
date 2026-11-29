@@ -725,3 +725,37 @@ TEST(ThreadSafeQueueTests, StopWakesTimedConsumerAndReadinessWaiter) {
   EXPECT_FALSE(consumer.get());
   EXPECT_FALSE(waiter.get());
 }
+
+TEST(ThreadSafeEventTests, PopWithWakeEarlyPredicateReturnsImmediatelyOnSubscriberSignal) {
+  using namespace std::chrono_literals;
+  safe::event_t<int> images;
+  safe::event_t<bool> idr_events;
+  idr_events.subscribe([&]() -> bool {
+    images.notify_waiters();
+    return true;
+  });
+
+  const auto started = std::chrono::steady_clock::now();
+  auto consumer = std::async(std::launch::async, [&] {
+    return images.pop(2s, [&] { return idr_events.peek(); });
+  });
+
+  std::this_thread::sleep_for(15ms);
+  idr_events.raise(true);
+
+  ASSERT_EQ(consumer.wait_for(1s), std::future_status::ready);
+  EXPECT_FALSE(consumer.get());
+  const auto elapsed = std::chrono::steady_clock::now() - started;
+  EXPECT_LT(elapsed, 500ms);
+
+  // If the predicate is already true before waiting, pop returns immediately without sleeping.
+  const auto pre_started = std::chrono::steady_clock::now();
+  EXPECT_FALSE(images.pop(2s, [&] { return idr_events.peek(); }));
+  EXPECT_LT(std::chrono::steady_clock::now() - pre_started, 200ms);
+
+  // If an image is already queued, pop still delivers it even when the predicate is true.
+  images.raise(42);
+  auto popped = images.pop(2s, [&] { return idr_events.peek(); });
+  ASSERT_TRUE(popped);
+  EXPECT_EQ(*popped, 42);
+}

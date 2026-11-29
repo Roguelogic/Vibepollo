@@ -117,22 +117,14 @@ namespace input::voidlink {
 
   // Resolves whether incoming pen packets should use Wacom Drawing Tablet mode (`true`) or
   // iPad-style Scroll & Tap (`false`).
-  // - "draw"   : always Drawing Tablet
-  // - "scroll" : always Scroll & Tap
-  // - "auto"   : follow VoidLink's Pencil Mode (`Stylus`/`Hovering Disabled` send VoidLink pen packets ->
-  //              Drawing Tablet, while VoidLink `Touch` routes to `touch_update` -> Scroll & Tap and
-  //              VoidLink `Mouse` routes to cursor/click); legacy Moonlight clients keep Scroll & Tap.
+  // - "draw" / "auto" : Drawing Tablet for all incoming pen packets (standard Moonlight styluses and
+  //                     VoidLink Stylus mode; VoidLink Touch/Mouse modes route to touch/mouse packets)
+  // - "scroll"        : explicit host override routing pen packets to Scroll & Tap emulation
   constexpr bool resolve_pencil_draw_mode(
     const std::string_view configured_mode,
-    const bool client_uses_voidlink_pen
+    [[maybe_unused]] const bool client_uses_voidlink_pen = true
   ) noexcept {
-    if (configured_mode == "draw") {
-      return true;
-    }
-    if (configured_mode == "scroll") {
-      return false;
-    }
-    return client_uses_voidlink_pen;
+    return configured_mode != "scroll";
   }
 
   // VoidLink's `Stroke Type: HD` hook filter (`phase1`) converts initial `LI_TOUCH_EVENT_DOWN` samples
