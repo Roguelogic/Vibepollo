@@ -56,6 +56,25 @@ TEST(MacosLidClosePolicy, KeepsStreamingWhenTheSettingIsOff) {
   }
 }
 
+TEST(MacosLockOnDisconnectPolicy, OffNeverLocks) {
+  EXPECT_FALSE(should_lock_screen_on_disconnect(lock_on_disconnect_mode_e::off, true, false, false, false));
+  EXPECT_FALSE(should_lock_screen_on_disconnect(lock_on_disconnect_mode_e::off, false, false, false, false));
+}
+
+TEST(MacosLockOnDisconnectPolicy, WhenLockedLocksOnlyIfSessionStartedLocked) {
+  EXPECT_TRUE(should_lock_screen_on_disconnect(lock_on_disconnect_mode_e::when_locked, true, false, false, false));
+  EXPECT_FALSE(should_lock_screen_on_disconnect(lock_on_disconnect_mode_e::when_locked, false, false, false, false));
+}
+
+TEST(MacosLockOnDisconnectPolicy, AlwaysLocksUnlessGuarded) {
+  EXPECT_TRUE(should_lock_screen_on_disconnect(lock_on_disconnect_mode_e::always, false, false, false, false));
+  EXPECT_TRUE(should_lock_screen_on_disconnect(lock_on_disconnect_mode_e::always, true, false, false, false));
+  // Guards: LoginWindow, already locked, or host shutting down/restarting.
+  EXPECT_FALSE(should_lock_screen_on_disconnect(lock_on_disconnect_mode_e::always, true, true, false, false));
+  EXPECT_FALSE(should_lock_screen_on_disconnect(lock_on_disconnect_mode_e::always, true, false, true, false));
+  EXPECT_FALSE(should_lock_screen_on_disconnect(lock_on_disconnect_mode_e::always, true, false, false, true));
+}
+
 TEST(MacosExclusiveLayoutPolicy, NothingToDoWhenOnlyTheStreamsDisplaysAreOn) {
   const auto plan = plan_exclusive_layout({5}, {5}, {1});
   EXPECT_TRUE(plan.turn_off.empty());

@@ -879,11 +879,10 @@ struct PinPairingSheet: View {
                 set: { next in
                   pin = String(next.filter(\.isNumber).prefix(4))
                 }
-              ),
-              prompt: Text("0000")
+              )
             )
             .labelsHidden()
-            .font(.system(size: 15, weight: .semibold, design: .monospaced))
+            .font(.system(size: 13, weight: .semibold, design: .monospaced))
             .multilineTextAlignment(.trailing)
             .frame(width: 110)
             .onSubmit {
@@ -892,17 +891,13 @@ struct PinPairingSheet: View {
           }
 
           LabeledContent(l10n.pick("기기 이름", "Device Name")) {
-            TextField(
-              "",
-              text: $deviceName,
-              prompt: Text(l10n.pick("예: iPad Pro", "e.g. iPad Pro"))
-            )
-            .labelsHidden()
-            .multilineTextAlignment(.trailing)
-            .frame(width: 210)
-            .onSubmit {
-              if isValidPin && !isSubmitting { submit() }
-            }
+            TextField("", text: $deviceName)
+              .labelsHidden()
+              .multilineTextAlignment(.trailing)
+              .frame(width: 210)
+              .onSubmit {
+                if isValidPin && !isSubmitting { submit() }
+              }
           }
         }
 

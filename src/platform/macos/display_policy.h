@@ -38,6 +38,28 @@ namespace platf::macos_display_policy {
    */
   lid_close_plan_t plan_lid_close(bool end_streams_on_lid_close, const std::vector<stream_role_e> &streams, bool app_running);
 
+  enum class lock_on_disconnect_mode_e : std::uint8_t {
+    off = 0,
+    when_locked = 1,
+    always = 2,
+  };
+
+  /**
+   * @brief Decide whether macOS should lock the screen when the last remote stream ends.
+   * @param mode Configured policy ("off", "when_locked", or "always").
+   * @param locked_at_start Whether the screen was already locked when the first stream started.
+   * @param is_loginwindow Whether Vibepollo is running in the pre-login LoginWindow session.
+   * @param is_currently_locked Whether the screen is already locked right now.
+   * @param host_shutting_down Whether the Vibepollo host itself is exiting/restarting/updating.
+   */
+  bool should_lock_screen_on_disconnect(
+    lock_on_disconnect_mode_e mode,
+    bool locked_at_start,
+    bool is_loginwindow,
+    bool is_currently_locked,
+    bool host_shutting_down
+  ) noexcept;
+
   struct exclusive_plan_t {
     std::vector<display_id_t> turn_off;  ///< Displays that are on but shouldn't be.
     std::vector<display_id_t> newly_tracked;  ///< Of those, the ones this session hasn't turned off before.

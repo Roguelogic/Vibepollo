@@ -479,6 +479,7 @@ final class HostStore: ObservableObject {
     next.opensAtLogin = b("opensAtLogin", false)
     next.allowOnLoginScreen = b("allowOnLoginScreen", false)
     next.lidCloseEndsStreams = b("lidCloseEndsStreams", true)
+    next.lockOnDisconnect = s("lockOnDisconnect", "off")
     next.updateCheckInterval = i("updateCheckInterval", 86400)
     next.notifyPreReleases = b("notifyPreReleases", true)
     next.autoDownloadUpdates = b("autoDownloadUpdates", true)

@@ -395,6 +395,7 @@ struct HostSettingsState: Equatable {
   var opensAtLogin: Bool = false
   var allowOnLoginScreen: Bool = false
   var lidCloseEndsStreams: Bool = true
+  var lockOnDisconnect: String = "off"
   var updateCheckInterval: Int = 86400
   var notifyPreReleases: Bool = true
   var autoDownloadUpdates: Bool = true

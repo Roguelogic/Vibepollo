@@ -35,6 +35,22 @@ namespace platf::macos_display_policy {
     return plan;
   }
 
+  bool should_lock_screen_on_disconnect(
+    const lock_on_disconnect_mode_e mode,
+    const bool locked_at_start,
+    const bool is_loginwindow,
+    const bool is_currently_locked,
+    const bool host_shutting_down
+  ) noexcept {
+    if (mode == lock_on_disconnect_mode_e::off || is_loginwindow || is_currently_locked || host_shutting_down) {
+      return false;
+    }
+    if (mode == lock_on_disconnect_mode_e::always) {
+      return true;
+    }
+    return locked_at_start;
+  }
+
   exclusive_plan_t plan_exclusive_layout(const std::vector<display_id_t> &active, const std::vector<display_id_t> &keep_on, const std::vector<display_id_t> &tracked, const bool defer_untracked) {
     exclusive_plan_t plan;
     for (const auto id : active) {

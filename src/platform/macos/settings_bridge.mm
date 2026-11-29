@@ -913,6 +913,7 @@ extern "C" void vibepollo_register_macos_native_ui(void) {
   out["opensAtLogin"] = opens_login;
   out["allowOnLoginScreen"] = allow_login_screen;
   out["lidCloseEndsStreams"] = config::sunshine.lid_close_ends_streams;
+  out["lockOnDisconnect"] = config::sunshine.macos_lock_on_disconnect.empty() ? "off" : config::sunshine.macos_lock_on_disconnect;
   out["updateCheckInterval"] = config::sunshine.update_check_interval_seconds;
   out["notifyPreReleases"] = config::sunshine.notify_pre_releases;
   out["autoDownloadUpdates"] = config::sunshine.auto_download_updates;

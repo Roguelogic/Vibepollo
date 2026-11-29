@@ -123,6 +123,17 @@ namespace platf {
   bool is_loginwindow_session();
 
   /**
+   * @brief Whether the current macOS console session screen is locked right now.
+   */
+  bool is_screen_locked() noexcept;
+
+  /**
+   * @brief Lock the current macOS user session immediately via login.framework's SACLockScreenImmediate.
+   * @return `true` if the lock request was dispatched.
+   */
+  bool lock_screen() noexcept;
+
+  /**
    * @brief Whether a non-root LaunchAgent launch occurred for a non-owner macOS account or while
    *        macOS has no active interactive Aqua session for this user.
    */

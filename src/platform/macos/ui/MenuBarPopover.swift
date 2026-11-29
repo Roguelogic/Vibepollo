@@ -101,6 +101,9 @@ struct MenuBarPopoverSnapshot: Equatable {
 @MainActor
 final class MenuBarPopoverStore: ObservableObject {
   @Published var snapshot: MenuBarPopoverSnapshot = .empty
+  @Published var isExpanded: Bool = false
+
+  var onSnapshotChanged: (() -> Void)?
 
   private var pollTimer: Timer?
   private var currentInterval: TimeInterval = 0
@@ -134,6 +137,7 @@ final class MenuBarPopoverStore: ObservableObject {
     let next = MenuBarPopoverSnapshot(dictionary: dict)
     if snapshot != next {
       snapshot = next
+      onSnapshotChanged?()
     }
     if active {
       rescheduleTimerIfNeeded()
@@ -146,7 +150,7 @@ final class MenuBarPopoverStore: ObservableObject {
     pollTimer?.invalidate()
     currentInterval = targetInterval
     let timer = Timer(timeInterval: targetInterval, repeats: true) { [weak self] _ in
-      Task { @MainActor [weak self] in
+      MainActor.assumeIsolated {
         self?.refresh()
       }
     }
@@ -156,115 +160,246 @@ final class MenuBarPopoverStore: ObservableObject {
   }
 }
 
-// MARK: - Native AppKit NSPopover Manager (Native macOS Tahoe Liquid Glass)
+// MARK: - Native AppKit NSMenu Manager (Swallows Outside Clicks, Zero Jitter)
 
 @MainActor
-final class MenuBarPopoverManager: NSObject, NSPopoverDelegate {
+final class MenuBarPopoverManager: NSObject, NSMenuDelegate {
   static let shared = MenuBarPopoverManager()
 
+  private static let menuWidth: CGFloat = 252
+
   let store = MenuBarPopoverStore()
-  private var popover: NSPopover?
-  private var globalClickMonitor: Any?
-  private var lastCloseTimestamp: CFAbsoluteTime = 0
-  private weak var anchorButton: NSStatusBarButton?
+  private var menu: NSMenu?
+  private var headerHostingView: NSHostingView<MenuBarMinimalPopoverView>?
+
+  // Expandable native menu items (toggled via isHidden below the disclosure chevron)
+  private var topSeparatorItem: NSMenuItem?
+  private var pairItem: NSMenuItem?
+  private var settingsItem: NSMenuItem?
+  private var stopAppItem: NSMenuItem?
+  private var bottomSeparatorItem: NSMenuItem?
+  private var restartItem: NSMenuItem?
+  private var quitItem: NSMenuItem?
+
+  private weak var activeAnchorButton: NSStatusBarButton?
+  private var menuOpen = false
 
   override private init() {
     super.init()
+    store.onSnapshotChanged = { [weak self] in
+      self?.syncDynamicMenuState()
+    }
   }
 
   var isShown: Bool {
-    popover?.isShown == true
+    menuOpen
   }
 
   func toggle(relativeTo button: NSStatusBarButton) {
     if VibepolloHostBridge.shared().isLoginWindowSession() {
       return
     }
-    if isShown {
+    if menuOpen {
       close()
-      return
-    }
-    // Avoid immediate reopen when clicking the status bar icon just dismissed the transient popover.
-    if CFAbsoluteTimeGetCurrent() - lastCloseTimestamp < 0.22 {
       return
     }
     show(relativeTo: button)
   }
 
   func show(relativeTo button: NSStatusBarButton) {
-    anchorButton = button
-    ensurePopover()
-    store.start()
+    ensureMenu()
+    guard let menu else { return }
 
-    guard let popover else { return }
-    popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
-    popover.contentViewController?.view.window?.makeKey()
-    installGlobalDismissMonitor()
+    activeAnchorButton = button
+    store.isExpanded = false
+    store.start()
+    syncDynamicMenuState()
+
+    menuOpen = true
+    button.highlight(true)
+    menu.popUp(
+      positioning: nil,
+      at: NSPoint(x: 0, y: button.bounds.height + 6),
+      in: button
+    )
+    finishMenuSession()
   }
 
   func close() {
-    removeGlobalDismissMonitor()
-    store.stop()
-    guard let popover, popover.isShown else { return }
-    lastCloseTimestamp = CFAbsoluteTimeGetCurrent()
-    popover.performClose(nil)
+    menu?.cancelTracking()
   }
 
-  func popoverDidClose(_ notification: Notification) {
-    lastCloseTimestamp = CFAbsoluteTimeGetCurrent()
-    removeGlobalDismissMonitor()
-    store.stop()
+  func menuDidClose(_ menu: NSMenu) {
+    finishMenuSession()
   }
 
-  private func ensurePopover() {
-    if popover != nil {
+  private func finishMenuSession() {
+    guard menuOpen || activeAnchorButton != nil else { return }
+    menuOpen = false
+    activeAnchorButton?.highlight(false)
+    activeAnchorButton = nil
+    store.stop()
+    // Keep current expanded items intact while macOS finishes fading out the closing NSMenu;
+    // show(relativeTo:) resets to collapsed cleanly before the next open.
+  }
+
+  private func toggleExpanded() {
+    let nextExpanded = !store.isExpanded
+    withAnimation(.easeInOut(duration: 0.16)) {
+      store.isExpanded = nextExpanded
+    }
+    syncExpandableItemsVisibility()
+  }
+
+  private func ensureMenu() {
+    if menu != nil {
       return
     }
 
+    let builtMenu = NSMenu()
+    builtMenu.autoenablesItems = false
+    builtMenu.minimumWidth = Self.menuWidth
+    builtMenu.delegate = self
+
     let rootView = MenuBarMinimalPopoverView(
       store: store,
-      onOpenSettings: { [weak self] route in
-        self?.close()
-        SettingsWindowManager.shared.openWindow(route: route)
-      },
-      onDismiss: { [weak self] in
-        self?.close()
+      onToggleExpanded: { [weak self] in
+        self?.toggleExpanded()
       }
     )
+    let hosting = NSHostingView(rootView: rootView)
+    hosting.frame = NSRect(x: 0, y: 0, width: Self.menuWidth, height: 150)
 
-    let hostingController = NSHostingController(rootView: rootView)
-    hostingController.sizingOptions = .preferredContentSize
+    let topItem = NSMenuItem()
+    topItem.view = hosting
+    builtMenu.addItem(topItem)
 
-    let pop = NSPopover()
-    pop.behavior = .transient
-    pop.animates = true
-    pop.delegate = self
-    pop.contentViewController = hostingController
-    self.popover = pop
+    let sep1 = NSMenuItem.separator()
+    let pair = makeActionItem(
+      title: "",
+      symbol: "key.horizontal",
+      keyEquivalent: "",
+      action: #selector(pairDeviceAction(_:))
+    )
+    let settings = makeActionItem(
+      title: "",
+      symbol: "gearshape",
+      keyEquivalent: ",",
+      action: #selector(openSettingsAction(_:))
+    )
+    let stopApp = makeActionItem(
+      title: "",
+      symbol: "stop.circle",
+      keyEquivalent: "",
+      action: #selector(stopRunningAppAction(_:))
+    )
+    let sep2 = NSMenuItem.separator()
+    let restart = makeActionItem(
+      title: "",
+      symbol: "arrow.clockwise",
+      keyEquivalent: "",
+      action: #selector(restartHostAction(_:))
+    )
+    let quit = makeActionItem(
+      title: "",
+      symbol: "power",
+      keyEquivalent: "q",
+      action: #selector(quitHostAction(_:))
+    )
+
+    for item in [sep1, pair, settings, stopApp, sep2, restart, quit] {
+      item.isHidden = true
+      builtMenu.addItem(item)
+    }
+
+    self.menu = builtMenu
+    self.headerHostingView = hosting
+    self.topSeparatorItem = sep1
+    self.pairItem = pair
+    self.settingsItem = settings
+    self.stopAppItem = stopApp
+    self.bottomSeparatorItem = sep2
+    self.restartItem = restart
+    self.quitItem = quit
+
+    syncDynamicMenuState()
   }
 
-  private func installGlobalDismissMonitor() {
-    removeGlobalDismissMonitor()
-    globalClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
-      let clickPoint = NSEvent.mouseLocation
-      Task { @MainActor [weak self] in
-        guard let self, self.isShown else { return }
-        if let btn = self.anchorButton, let win = btn.window {
-          let rect = win.convertToScreen(btn.convert(btn.bounds, to: nil)).insetBy(dx: -4, dy: -4)
-          if rect.contains(clickPoint) {
-            return
-          }
-        }
-        self.close()
-      }
+  private func makeActionItem(
+    title: String,
+    symbol: String,
+    keyEquivalent: String,
+    action: Selector
+  ) -> NSMenuItem {
+    let item = NSMenuItem(title: title, action: action, keyEquivalent: keyEquivalent)
+    item.target = self
+    item.isEnabled = true
+    if let img = NSImage(systemSymbolName: symbol, accessibilityDescription: nil) {
+      let config = NSImage.SymbolConfiguration(pointSize: 13, weight: .regular)
+      item.image = img.withSymbolConfiguration(config) ?? img
+    }
+    return item
+  }
+
+  private func syncDynamicMenuState() {
+    let l10n = store.l10n
+    pairItem?.title = l10n.pick("기기 페어링 (PIN)...", "Pair Device (PIN)...")
+    settingsItem?.title = l10n.pick("설정...", "Settings...")
+    stopAppItem?.title = l10n.pick("원격 세션 종료", "End Remote Session")
+    restartItem?.title = l10n.pick("Vibepollo 재시작", "Restart Vibepollo")
+    quitItem?.title = l10n.pick("Vibepollo 종료", "Quit Vibepollo")
+    syncExpandableItemsVisibility()
+    syncHeaderViewSize()
+  }
+
+  private func syncExpandableItemsVisibility() {
+    let expanded = store.isExpanded
+    topSeparatorItem?.isHidden = !expanded
+    pairItem?.isHidden = !expanded
+    settingsItem?.isHidden = !expanded
+    stopAppItem?.isHidden = !expanded || !store.snapshot.appRunning
+    bottomSeparatorItem?.isHidden = !expanded
+    restartItem?.isHidden = !expanded
+    quitItem?.isHidden = !expanded
+  }
+
+  private func syncHeaderViewSize() {
+    guard let hosting = headerHostingView else { return }
+    hosting.frame.size.width = Self.menuWidth
+    hosting.layoutSubtreeIfNeeded()
+    let targetHeight = max(ceil(hosting.fittingSize.height), 120)
+    if abs(hosting.frame.size.height - targetHeight) > 0.5
+      || abs(hosting.frame.size.width - Self.menuWidth) > 0.5
+    {
+      hosting.frame = NSRect(x: 0, y: 0, width: Self.menuWidth, height: targetHeight)
     }
   }
 
-  private func removeGlobalDismissMonitor() {
-    if let monitor = globalClickMonitor {
-      NSEvent.removeMonitor(monitor)
-      globalClickMonitor = nil
+  // MARK: - Native Menu Actions
+
+  @objc private func pairDeviceAction(_ sender: Any?) {
+    DispatchQueue.main.async {
+      SettingsWindowManager.shared.openWindow(route: "/pin")
     }
+  }
+
+  @objc private func openSettingsAction(_ sender: Any?) {
+    DispatchQueue.main.async {
+      SettingsWindowManager.shared.openWindow(route: nil)
+    }
+  }
+
+  @objc private func stopRunningAppAction(_ sender: Any?) {
+    VibepolloHostBridge.shared().terminateRunningApp()
+    store.refresh()
+  }
+
+  @objc private func restartHostAction(_ sender: Any?) {
+    VibepolloHostBridge.shared().restartHost()
+  }
+
+  @objc private func quitHostAction(_ sender: Any?) {
+    VibepolloHostBridge.shared().quitHost()
   }
 }
 
@@ -306,18 +441,48 @@ private struct MinimalMetricRow: View {
   }
 }
 
-// MARK: - Main Minimalist Popover View (Streaming & Encoder Only)
+// MARK: - Disclosure Bar (BetterDisplay Style)
+
+private struct PopoverDisclosureBar: View {
+  let isExpanded: Bool
+  let accessibilityLabel: String
+  let onToggle: () -> Void
+
+  @ViewState private var hovered = false
+
+  var body: some View {
+    Button(action: onToggle) {
+      Image(systemName: "chevron.down")
+        .font(.system(size: 11, weight: .semibold))
+        .foregroundStyle(hovered ? .primary : .secondary)
+        .rotationEffect(.degrees(isExpanded ? 180 : 0))
+        .frame(maxWidth: .infinity)
+        .frame(height: 20)
+        .background(
+          RoundedRectangle(cornerRadius: 7, style: .continuous)
+            .fill(hovered ? Color.primary.opacity(0.07) : Color.clear)
+        )
+        .contentShape(Rectangle())
+    }
+    .buttonStyle(.plain)
+    .accessibilityLabel(accessibilityLabel)
+    .onHover { isHovering in
+      hovered = isHovering
+    }
+  }
+}
+
+// MARK: - Main Minimalist Menu Header View (Streaming & Encoder + Disclosure Toggle)
 
 struct MenuBarMinimalPopoverView: View {
   @ObservedObject var store: MenuBarPopoverStore
-  let onOpenSettings: (String?) -> Void
-  let onDismiss: () -> Void
+  let onToggleExpanded: () -> Void
 
   private var l10n: L10n { store.l10n }
   private var snap: MenuBarPopoverSnapshot { store.snapshot }
 
   var body: some View {
-    VStack(spacing: 8) {
+    VStack(spacing: 6) {
       headerRow
 
       VStack(alignment: .leading, spacing: 9) {
@@ -328,69 +493,31 @@ struct MenuBarMinimalPopoverView: View {
       .frame(maxWidth: .infinity, alignment: .leading)
       .padding(10)
       .background(.fill.quaternary, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+
+      PopoverDisclosureBar(
+        isExpanded: store.isExpanded,
+        accessibilityLabel: store.isExpanded
+          ? l10n.pick("메뉴 접기", "Collapse Menu")
+          : l10n.pick("메뉴 펼치기", "Expand Menu"),
+        onToggle: onToggleExpanded
+      )
     }
-    .padding(8)
-    .frame(width: 248)
+    .padding(.horizontal, 10)
+    .padding(.top, 6)
+    .padding(.bottom, 2)
+    .frame(width: 252, alignment: .top)
   }
 
-  // MARK: Header (App Name + Native Action Menu)
+  // MARK: Header
 
   private var headerRow: some View {
     HStack {
       Text("Vibepollo")
         .font(.system(size: 13, weight: .medium))
         .foregroundStyle(.secondary)
-        .padding(.leading, 6)
+        .padding(.leading, 4)
 
       Spacer()
-
-      Menu {
-        Button {
-          onOpenSettings("/pin")
-        } label: {
-          Label(l10n.pick("기기 페어링 (PIN)...", "Pair Device (PIN)..."), systemImage: "key.horizontal")
-        }
-
-        Button {
-          onOpenSettings(nil)
-        } label: {
-          Label(l10n.pick("설정...", "Settings..."), systemImage: "gear")
-        }
-
-        if snap.appRunning {
-          Button {
-            VibepolloHostBridge.shared().terminateRunningApp()
-            store.refresh()
-          } label: {
-            Label(l10n.pick("실행 중인 앱 종료", "Stop Running App"), systemImage: "stop.circle")
-          }
-        }
-
-        Divider()
-
-        Button {
-          onDismiss()
-          VibepolloHostBridge.shared().restartHost()
-        } label: {
-          Label(l10n.pick("Vibepollo 재시작", "Restart Vibepollo"), systemImage: "arrow.clockwise")
-        }
-
-        Button {
-          onDismiss()
-          VibepolloHostBridge.shared().quitHost()
-        } label: {
-          Label(l10n.pick("Vibepollo 종료", "Quit Vibepollo"), systemImage: "power")
-        }
-      } label: {
-        Image(systemName: "list.bullet")
-          .font(.system(size: 13, weight: .medium))
-          .foregroundStyle(.primary)
-          .frame(width: 22, height: 22)
-      }
-      .menuStyle(.borderlessButton)
-      .menuIndicator(.hidden)
-      .fixedSize()
-      .padding(.trailing, 2)
     }
   }
 

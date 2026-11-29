@@ -66,9 +66,12 @@
 #include "misc.h"
 #include "src/platform/common_services.h"
 #include "src/boost_process_shim.h"
+#include "src/config.h"
 #include "src/entry_handler.h"
+#include "src/globals.h"
 #include "src/logging.h"
 #include "src/platform/common.h"
+#include "src/platform/macos/display_policy.h"
 #include "src/platform/macos/palm_rejection.h"
 #include "src/platform/macos/update_handoff_policy.h"
 
@@ -2229,12 +2232,77 @@ namespace platf {
     // Unimplemented
   }
 
+  namespace {
+    std::atomic<bool> g_macos_stream_active {false};
+    std::atomic<bool> g_macos_locked_at_stream_start {false};
+  }  // namespace
+
+  bool is_screen_locked() noexcept {
+    CFDictionaryRef session = CGSessionCopyCurrentDictionary();
+    if (!session) {
+      return false;
+    }
+    bool locked = false;
+    if (const void *locked_val = CFDictionaryGetValue(session, CFSTR("CGSSessionScreenIsLocked"))) {
+      if (CFGetTypeID(locked_val) == CFBooleanGetTypeID()) {
+        locked = CFBooleanGetValue(static_cast<CFBooleanRef>(locked_val));
+      } else if (CFGetTypeID(locked_val) == CFNumberGetTypeID()) {
+        int locked_int = 0;
+        if (CFNumberGetValue(static_cast<CFNumberRef>(locked_val), kCFNumberIntType, &locked_int)) {
+          locked = (locked_int != 0);
+        }
+      }
+    }
+    CFRelease(session);
+    return locked;
+  }
+
+  bool lock_screen() noexcept {
+    using sac_lock_fn = void (*)();
+    static sac_lock_fn lock_fn = []() -> sac_lock_fn {
+      void *handle = ::dlopen("/System/Library/PrivateFrameworks/login.framework/Versions/Current/login", RTLD_LAZY | RTLD_LOCAL);
+      if (!handle) {
+        return nullptr;
+      }
+      return reinterpret_cast<sac_lock_fn>(::dlsym(handle, "SACLockScreenImmediate"));
+    }();
+    if (!lock_fn) {
+      BOOST_LOG(warning) << "Unable to lock macOS screen: SACLockScreenImmediate symbol unavailable"sv;
+      return false;
+    }
+    lock_fn();
+    return true;
+  }
+
   void streaming_will_start() {
-    // Nothing to do
+    g_macos_stream_active.store(true, std::memory_order_release);
+    g_macos_locked_at_stream_start.store(!is_loginwindow_session() && is_screen_locked(), std::memory_order_release);
   }
 
   void streaming_will_stop() {
-    // Nothing to do
+    g_macos_stream_active.store(false, std::memory_order_release);
+    const bool locked_at_start = g_macos_locked_at_stream_start.exchange(false, std::memory_order_acq_rel);
+    const auto cfg_mode = config::get_macos_lock_on_disconnect();
+    const auto policy_mode =
+      cfg_mode == config::macos_lock_on_disconnect_e::always      ? macos_display_policy::lock_on_disconnect_mode_e::always :
+      cfg_mode == config::macos_lock_on_disconnect_e::when_locked ? macos_display_policy::lock_on_disconnect_mode_e::when_locked :
+                                                                    macos_display_policy::lock_on_disconnect_mode_e::off;
+    const bool host_shutting_down = mail::man && mail::man->event<bool>(mail::shutdown)->peek();
+    if (!macos_display_policy::should_lock_screen_on_disconnect(
+          policy_mode,
+          locked_at_start,
+          is_loginwindow_session(),
+          is_screen_locked(),
+          host_shutting_down)) {
+      return;
+    }
+    BOOST_LOG(info) << "Locking macOS screen after last remote session ended (mode="sv
+                    << (cfg_mode == config::macos_lock_on_disconnect_e::always ? "always"sv : "when_locked"sv) << ')';
+    dispatch_async(dispatch_get_main_queue(), ^{
+      if (!g_macos_stream_active.load(std::memory_order_acquire) && !is_screen_locked()) {
+        (void) lock_screen();
+      }
+    });
   }
 
   void restart_on_exit() {

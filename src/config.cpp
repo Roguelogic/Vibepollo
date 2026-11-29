@@ -862,6 +862,7 @@ namespace config {
     std::atomic<macos_scroll_inertia_e> g_macos_scroll_inertia {macos_scroll_inertia_e::macos};
     std::atomic<macos_pencil_mode_e> g_macos_pencil_mode {macos_pencil_mode_e::follow_client};
     std::atomic<bool> g_macos_palm_rejection {true};
+    std::atomic<macos_lock_on_disconnect_e> g_macos_lock_on_disconnect {macos_lock_on_disconnect_e::off};
 
     void publish_macos_input_snapshots() noexcept {
       macos_scroll_inertia_e inertia = macos_scroll_inertia_e::macos;
@@ -880,6 +881,16 @@ namespace config {
       }
       g_macos_pencil_mode.store(pmode, std::memory_order_release);
       g_macos_palm_rejection.store(input.macos_palm_rejection, std::memory_order_release);
+    }
+
+    void publish_macos_lock_on_disconnect_snapshot() noexcept {
+      macos_lock_on_disconnect_e mode = macos_lock_on_disconnect_e::off;
+      if (sunshine.macos_lock_on_disconnect == "when_locked") {
+        mode = macos_lock_on_disconnect_e::when_locked;
+      } else if (sunshine.macos_lock_on_disconnect == "always") {
+        mode = macos_lock_on_disconnect_e::always;
+      }
+      g_macos_lock_on_disconnect.store(mode, std::memory_order_release);
     }
 
     std::string sanitize_config_value(std::string_view raw) {
@@ -938,6 +949,10 @@ namespace config {
 
   bool get_macos_palm_rejection() noexcept {
     return g_macos_palm_rejection.load(std::memory_order_acquire);
+  }
+
+  macos_lock_on_disconnect_e get_macos_lock_on_disconnect() noexcept {
+    return g_macos_lock_on_disconnect.load(std::memory_order_acquire);
   }
 
   std::mutex &config_file_mutex() {
@@ -1910,6 +1925,8 @@ namespace config {
 
     bool_f(vars, "system_tray", sunshine.system_tray);
     bool_f(vars, "lid_close_ends_streams", sunshine.lid_close_ends_streams);
+    string_restricted_f(vars, "macos_lock_on_disconnect", sunshine.macos_lock_on_disconnect, {"off"sv, "when_locked"sv, "always"sv});
+    publish_macos_lock_on_disconnect_snapshot();
     bool_f(vars, "hide_tray_controls", sunshine.hide_tray_controls);
     bool_f(vars, "enable_pairing", sunshine.enable_pairing);
     bool_f(vars, "enable_discovery", sunshine.enable_discovery);
@@ -2504,6 +2521,7 @@ namespace config {
           key == "macos_palm_rejection" ||
           key == "locale" ||
           key == "lid_close_ends_streams" ||
+          key == "macos_lock_on_disconnect" ||
           key == "enable_pairing" ||
           key == "sunshine_name" ||
           key == "min_log_level" ||

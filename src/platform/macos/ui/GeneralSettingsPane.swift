@@ -118,6 +118,25 @@ struct GeneralSettingsPane: View {
             subtitle: l10n.pick("재부팅 직후 암호 입력 화면에서도 원격 스트리밍 접속을 허용합니다.", "Allow remote connections before signing in to macOS.")
           )
         }
+
+        Picker(
+          selection: Binding(
+            get: { store.settings.lockOnDisconnect },
+            set: { v in
+              store.settings.lockOnDisconnect = v
+              store.patchSettings(["macos_lock_on_disconnect": v])
+            }
+          )
+        ) {
+          Text(l10n.pick("끔", "Off")).tag("off")
+          Text(l10n.pick("잠긴 상태에서 접속했을 때만", "Only If Locked on Connect")).tag("when_locked")
+          Text(l10n.pick("항상 잠금", "Always")).tag("always")
+        } label: {
+          SettingsRowLabel(
+            title: l10n.pick("연결 종료 시 화면 잠금", "Lock Screen on Disconnect"),
+            subtitle: l10n.pick("마지막 원격 세션이 종료되면 Mac 화면을 자동으로 잠급니다.", "Automatically lock your Mac when the last remote session ends.")
+          )
+        }
       }
 
       Section(l10n.pick("시스템 권한", "System Permissions")) {

@@ -77,7 +77,8 @@ final class SettingsWindowManager: NSObject, NSWindowDelegate {
     installSheetFocusObserversIfNeeded()
 
     // Raycast / OrbStack behavior: show in Dock & Cmd+Tab while the Settings window is open.
-    if NSApp.activationPolicy() != .regular {
+    let switchedPolicy = NSApp.activationPolicy() != .regular
+    if switchedPolicy {
       NSApp.setActivationPolicy(.regular)
     }
 
@@ -126,6 +127,12 @@ final class SettingsWindowManager: NSObject, NSWindowDelegate {
     window?.makeKeyAndOrderFront(nil)
     syncWindowChrome()
     NSApp.activate(ignoringOtherApps: true)
+    if switchedPolicy {
+      DispatchQueue.main.async { [weak self] in
+        self?.window?.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+      }
+    }
 
     if !wasVisible {
       clearAutomaticTextFieldFocus()

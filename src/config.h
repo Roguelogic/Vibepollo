@@ -449,6 +449,7 @@ namespace config {
     bool realtime_stats_enabled {true};  ///< Sample live host stats (CPU/GPU/RAM/VRAM) for native diagnostics
     int realtime_stats_poll_interval_ms {2000};  ///< Host stats sampler interval in milliseconds
     bool lid_close_ends_streams {true};  ///< macOS: end streams when a MacBook's lid closes, even if the Mac stays awake.
+    std::string macos_lock_on_disconnect {"off"};  ///< macOS: "off", "when_locked", or "always" — lock screen when the last remote session ends.
     bool auto_download_updates {true};  ///< Automatically download available updates in the background.
     bool auto_install_updates {true};  ///< Automatically install downloaded updates and restart when idle.
   };
@@ -476,10 +477,17 @@ namespace config {
     draw = 2,
   };
 
+  enum class macos_lock_on_disconnect_e : std::uint8_t {
+    off = 0,
+    when_locked = 1,
+    always = 2,
+  };
+
   // Lock-free snapshots published by apply_config() for real-time 120Hz input threads.
   macos_scroll_inertia_e get_macos_scroll_inertia() noexcept;
   macos_pencil_mode_e get_macos_pencil_mode() noexcept;
   bool get_macos_palm_rejection() noexcept;
+  macos_lock_on_disconnect_e get_macos_lock_on_disconnect() noexcept;
 
   // Thread-safe atomic config-file persistence & shared hot-reload policy.
   std::mutex &config_file_mutex();
