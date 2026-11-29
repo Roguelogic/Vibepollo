@@ -17,13 +17,12 @@
 
 /**
  * @brief Register a platform-native UI launcher (e.g. macOS SwiftUI Settings window).
- *        When set and returning true, `launch_ui()` opens the native UI instead of a browser URL.
  */
 void set_native_ui_launcher(std::function<bool(std::string_view)> launcher);
 
 /**
- * @brief Launch the UI (native window on macOS when available, otherwise Web UI).
- * @param path Optional path to append to the base URL or route into the native UI.
+ * @brief Launch the native UI window.
+ * @param path Optional route to open inside the native UI.
  * @examples
  * launch_ui();
  * launch_ui("/pin");
@@ -35,17 +34,6 @@ void launch_ui(const std::optional<std::string> &path = std::nullopt);
  * @brief Functions for handling command line arguments.
  */
 namespace args {
-  /**
-   * @brief Reset the user credentials.
-   * @param name The name of the program.
-   * @param argc The number of arguments.
-   * @param argv The arguments.
-   * @examples
-   * creds("sunshine", 2, {"new_username", "new_password"});
-   * @examples_end
-   */
-  int creds(const char *name, int argc, char *argv[]);
-
   /**
    * @brief Print help to stdout, then exit.
    * @param name The name of the program.

@@ -12,10 +12,10 @@
     #include <Windows.h>
     #include <accctrl.h>
     #include <aclapi.h>
-    #define TRAY_ICON WEB_DIR "images/apollo.ico"
-    #define TRAY_ICON_PLAYING WEB_DIR "images/apollo-playing.ico"
-    #define TRAY_ICON_PAUSING WEB_DIR "images/apollo-pausing.ico"
-    #define TRAY_ICON_LOCKED WEB_DIR "images/apollo-locked.ico"
+    #define TRAY_ICON SUNSHINE_ASSETS_DIR "/images/apollo.ico"
+    #define TRAY_ICON_PLAYING SUNSHINE_ASSETS_DIR "/images/apollo-playing.ico"
+    #define TRAY_ICON_PAUSING SUNSHINE_ASSETS_DIR "/images/apollo-pausing.ico"
+    #define TRAY_ICON_LOCKED SUNSHINE_ASSETS_DIR "/images/apollo-locked.ico"
   #elif defined(__linux__) || defined(linux) || defined(__linux)
     #define TRAY_ICON SUNSHINE_TRAY_PREFIX "-tray"
     #define TRAY_ICON_PLAYING SUNSHINE_TRAY_PREFIX "-playing"
@@ -23,10 +23,10 @@
     #define TRAY_ICON_LOCKED SUNSHINE_TRAY_PREFIX "-locked"
   #elif defined(__APPLE__) || defined(__MACH__)
     // SVGs stay crisp as menu bar template images; the PNGs have a shadow baked in.
-    #define TRAY_ICON WEB_DIR "images/logo-apollo.svg"
-    #define TRAY_ICON_PLAYING WEB_DIR "images/apollo-playing.svg"
-    #define TRAY_ICON_PAUSING WEB_DIR "images/apollo-pausing.svg"
-    #define TRAY_ICON_LOCKED WEB_DIR "images/apollo-locked.svg"
+    #define TRAY_ICON SUNSHINE_ASSETS_DIR "/images/logo-apollo.svg"
+    #define TRAY_ICON_PLAYING SUNSHINE_ASSETS_DIR "/images/apollo-playing.svg"
+    #define TRAY_ICON_PAUSING SUNSHINE_ASSETS_DIR "/images/apollo-pausing.svg"
+    #define TRAY_ICON_LOCKED SUNSHINE_ASSETS_DIR "/images/apollo-locked.svg"
     #include "platform/macos/misc.h"
 
     #include <dispatch/dispatch.h>
@@ -53,7 +53,6 @@
 
   // local includes
   #include "config.h"
-  #include "confighttp.h"
   #include "file_handler.h"
   #include "logging.h"
   #include "network.h"
@@ -943,7 +942,7 @@ namespace system_tray {
       started = tray_worker.start([]() {
         tray_set_log_callback(&tray_log_bridge);
         // Only the worker that owns startup may change the live tray menu.
-        static const std::string title = utf8ToAcp("Open Apollo (" + config::nvhttp.sunshine_name + ":" + std::to_string(net::map_port(confighttp::PORT_HTTPS)) + ")");
+        static const std::string title = utf8ToAcp("Open Vibepollo (" + config::nvhttp.sunshine_name + ")");
         tray.menu[0].text = title.c_str();
         if (config::sunshine.hide_tray_controls) {
           tray.menu[1].text = nullptr;
@@ -974,7 +973,7 @@ namespace system_tray {
       return 1;
     }
 
-    static const std::string title_str = "Open Apollo (" + config::nvhttp.sunshine_name + ":" + std::to_string(net::map_port(confighttp::PORT_HTTPS)) + ")";
+    static const std::string title_str = "Open Vibepollo";
     tray.menu[0].text = title_str.c_str();
 
     if (config::sunshine.hide_tray_controls) {

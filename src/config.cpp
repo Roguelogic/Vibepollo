@@ -622,8 +622,6 @@ namespace config {
   };
 
   nvhttp_t nvhttp {
-    "lan",  // origin web manager
-
     PRIVATE_KEY_FILE,
     CERTIFICATE_FILE,
 
@@ -715,10 +713,6 @@ namespace config {
     "en",  // locale
     default_min_log_level(),  // min_log_level
     0,  // flags
-    {},  // User file
-    {},  // Username
-    {},  // Password
-    {},  // Password Salt
     (platf::appdata() / default_config_filename).string(),  // config file
     {},  // cmd args
     47989,  // Base port number
@@ -731,8 +725,6 @@ namespace config {
     {},  // prep commands
     {},  // state commands
     {},  // server commands
-    std::chrono::hours {2},  // session_token_ttl default 2h
-    std::chrono::hours {24 * 7},  // remember_me_refresh_token_ttl default 7d
     86400,  // update_check_interval_seconds default 24h
     true,  // session_history_enabled
     0,  // session_history_ttl_days (disabled by default)
@@ -757,9 +749,6 @@ namespace config {
     std::unordered_map<std::string, std::string> command_line_overrides;
 
     void reset_runtime_config_to_defaults() {
-      const auto preserved_username = sunshine.username;
-      const auto preserved_password = sunshine.password;
-      const auto preserved_salt = sunshine.salt;
       const auto preserved_config_file = sunshine.config_file;
       const auto preserved_cmd = sunshine.cmd;
 
@@ -771,9 +760,6 @@ namespace config {
       lossless_scaling = default_lossless_scaling;
 
       sunshine = default_sunshine;
-      sunshine.username = preserved_username;
-      sunshine.password = preserved_password;
-      sunshine.salt = preserved_salt;
       sunshine.config_file = preserved_config_file;
       sunshine.cmd = preserved_cmd;
     }
@@ -1519,11 +1505,10 @@ namespace config {
 
   void log_config_settings(const std::unordered_map<std::string, std::string> &vars, bool save) {
     for (auto &[name, val] : vars) {
-      bool is_redacted = std::ranges::find(config::redacted_config, name) != config::redacted_config.end();
 #ifdef _WIN32
-      BOOST_LOG(info) << "config: '"sv << name << "' = "sv << (is_redacted ? "[redacted]" : utf8ToAcp(val));
+      BOOST_LOG(info) << "config: '"sv << name << "' = "sv << utf8ToAcp(val);
 #else
-      BOOST_LOG(info) << "config: '"sv << name << "' = "sv << (is_redacted ? "[redacted]" : val);
+      BOOST_LOG(info) << "config: '"sv << name << "' = "sv << val;
 #endif
       if (save) {
         modified_config_settings[name] = val;
@@ -1801,10 +1786,6 @@ namespace config {
     path_f(vars, "file_state", nvhttp.file_state);
     path_f(vars, "vibeshine_file_state", nvhttp.vibeshine_file_state);
 
-    // Must be run after "file_state"
-    config::sunshine.credentials_file = config::nvhttp.file_state;
-    path_f(vars, "credentials_file", config::sunshine.credentials_file);
-
     string_f(vars, "external_ip", nvhttp.external_ip);
     list_prep_cmd_f(vars, "global_prep_cmd", config::sunshine.prep_cmds);
     list_prep_cmd_f(vars, "global_state_cmd", config::sunshine.state_cmds);
@@ -1822,34 +1803,6 @@ namespace config {
     bool_f(vars, "install_steam_audio_drivers", audio.install_steam_drivers);
     bool_f(vars, "keep_sink_default", audio.keep_default);
     bool_f(vars, "auto_capture_sink", audio.auto_capture);
-
-    string_restricted_f(vars, "origin_web_ui_allowed", nvhttp.origin_web_ui_allowed, {"pc"sv, "lan"sv, "wan"sv});
-    // reflect origin ACL update immediately in HTTP layer
-    if (modified_config_settings.contains("origin_web_ui_allowed")) {
-      http::refresh_origin_acl();
-    }
-
-    std::vector<std::string> user_csrf_origins;
-    list_string_f(vars, "csrf_allowed_origins", user_csrf_origins);
-
-    sunshine.csrf_allowed_origins = {
-      "https://localhost",
-      "https://127.0.0.1",
-      "https://[::1]"
-    };
-
-    bool csrf_invalid_config = false;
-    for (const auto &origin : user_csrf_origins) {
-      if (origin.size() > 8 && origin.starts_with("https://")) {
-        sunshine.csrf_allowed_origins.push_back(origin);
-      } else if (!origin.empty()) {
-        csrf_invalid_config = true;
-        BOOST_LOG(warning) << "Invalid 'csrf_allowed_origins' entry rejected: "sv << origin;
-      }
-    }
-    if (csrf_invalid_config) {
-      BOOST_LOG(warning) << "csrf_allowed_origins entries must be https:// origins.";
-    }
 
     int to = -1;
     int_between_f(vars, "ping_timeout", to, {-1, std::numeric_limits<int>::max()});
@@ -2051,27 +2004,6 @@ namespace config {
       vars.erase(it);
     }
 
-    // Parse session token TTL (seconds) if provided
-    {
-      int ttl_secs = -1;
-      int_between_f(vars, "session_token_ttl_seconds", ttl_secs, {1, std::numeric_limits<int>::max()});
-      if (ttl_secs > 0) {
-        sunshine.session_token_ttl = std::chrono::seconds {ttl_secs};
-      }
-    }
-    // Parse remember-me refresh token TTL (seconds) if provided
-    {
-      int ttl_secs = -1;
-      int_between_f(
-        vars,
-        "remember_me_refresh_token_ttl_seconds",
-        ttl_secs,
-        {1, std::numeric_limits<int>::max()}
-      );
-      if (ttl_secs > 0) {
-        sunshine.remember_me_refresh_token_ttl = std::chrono::seconds {ttl_secs};
-      }
-    }
     {
       int retention_days = config::sunshine.session_history_ttl_days;
       int_between_f(vars, "session_history_ttl_days", retention_days, {0, std::numeric_limits<int>::max()});
@@ -2575,7 +2507,6 @@ namespace config {
           key == "enable_pairing" ||
           key == "sunshine_name" ||
           key == "min_log_level" ||
-          key == "origin_web_ui_allowed" ||
           key == "update_check_interval" ||
           key == "notify_pre_releases" ||
           key == "auto_download_updates" ||

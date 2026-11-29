@@ -340,22 +340,8 @@ sunshine_register_component(NAME test_component_pairing_recovery TEST_SOURCE uni
 sunshine_register_component(NAME test_component_virtual_display_scale TEST_SOURCE unit/test_virtual_display_scale.cpp)
 sunshine_register_component(NAME test_component_color_profile_policy TEST_SOURCE unit/test_color_profile_policy.cpp)
 
-sunshine_register_component(NAME test_component_http_auth TEST_SOURCE unit/test_http_auth.cpp
-    EXTRA_TEST_SOURCES "${CMAKE_CURRENT_LIST_DIR}/unit/test_confighttp.cpp"
-    PRODUCT_SOURCES
-        "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/http_auth_policy.cpp"
-        "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/http_auth_request_policy.cpp"
-        "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/config_http_policy.cpp"
-    LINK_LIBRARIES GTest::gmock nlohmann_json::nlohmann_json sunshine_test_simple_web_headers
-        Boost::algorithm Boost::function Boost::property_tree)
 sunshine_register_component(NAME test_component_http_policy TEST_SOURCE unit/test_httpcommon.cpp
-    PRODUCT_SOURCES "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/http_policy.cpp"
-    LINK_LIBRARIES Boost::property_tree)
-sunshine_register_component(NAME test_component_https_listener_diagnostics
-    TEST_SOURCE unit/test_https_listener_diagnostics.cpp
-    PRODUCT_SOURCES "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/http_auth_request_policy.cpp"
-    LINK_LIBRARIES nlohmann_json::nlohmann_json sunshine_test_simple_web_headers
-        Boost::algorithm Boost::function Boost::property_tree)
+    PRODUCT_SOURCES "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/http_policy.cpp")
 sunshine_register_component(NAME test_component_network_policy TEST_SOURCE unit/test_network.cpp
     PRODUCT_SOURCES "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/network_policy.cpp"
     LINK_LIBRARIES Boost::algorithm Boost::asio)
@@ -402,10 +388,6 @@ sunshine_register_component(NAME test_component_logging_policy TEST_SOURCE unit/
     PRODUCT_SOURCES "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/logging_policy.cpp")
 sunshine_register_component(NAME test_component_entry_metadata TEST_SOURCE unit/test_entry_handler.cpp
     PRODUCT_SOURCES "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/entry_metadata.cpp")
-sunshine_register_component(NAME test_component_entry_credentials TEST_SOURCE unit/test_entry_credentials.cpp)
-sunshine_register_component(NAME test_component_config_http_policy TEST_SOURCE unit/test_config_http_policy.cpp
-    PRODUCT_SOURCES "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/config_http_policy.cpp"
-    LINK_LIBRARIES Boost::asio Boost::system)
 sunshine_register_component(NAME test_component_http_pairing_policy TEST_SOURCE unit/test_http_pairing.cpp
     PRODUCT_SOURCES "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/http_pairing_policy.cpp"
                     "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/state_storage_policy.cpp"
@@ -551,6 +533,12 @@ if(Python3_Interpreter_FOUND AND SUNSHINE_TEST_ENABLE_COMPONENT)
             "${CMAKE_CURRENT_LIST_DIR}/unit/platform/macos/test_loginwindow_handoff.py"
             --compiler "${CMAKE_CXX_COMPILER}")
     set_tests_properties(regression_macos_loginwindow_handoff PROPERTIES LABELS "component" TIMEOUT 60)
+
+    add_test(NAME regression_macos_restart_on_exit
+        COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_CURRENT_LIST_DIR}/unit/platform/macos/test_restart_on_exit.py"
+            --compiler "${CMAKE_CXX_COMPILER}")
+    set_tests_properties(regression_macos_restart_on_exit PROPERTIES LABELS "component" TIMEOUT 60)
 
     add_test(NAME regression_macos_link_dependencies
         COMMAND "${Python3_EXECUTABLE}"

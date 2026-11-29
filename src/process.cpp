@@ -49,9 +49,9 @@
 #include "app_audio_termination.h"
 #include "app_catalog_policy.h"
 #include "app_framegen_config.h"
+#include "apps_store.h"
 #include "audio.h"
 #include "config.h"
-#include "confighttp.h"
 #include "crypto.h"
 #include "display_device.h"
 #include "deferred_action.h"
@@ -5018,7 +5018,7 @@ namespace proc {
       proc.terminate(false, false);
     }
     catalog::refresh(file_name,
-      {nvhttp::stream_lifecycle_mutex(), config::apply_gate_mutex(), confighttp::apps_file_mutex()}, proc.catalog_state(),
+      {nvhttp::stream_lifecycle_mutex(), config::apply_gate_mutex(), apps_store::apps_file_mutex()}, proc.catalog_state(),
       [](const std::string &path) -> std::optional<catalog::snapshot_t> {
 #ifdef _WIN32
         // Keep the target's single bounded readiness/recovery pass, after

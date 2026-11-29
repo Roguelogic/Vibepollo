@@ -18,7 +18,6 @@ import tempfile
 root = pathlib.Path(sys.argv[1]) if len(sys.argv) > 1 else pathlib.Path(__file__).resolve().parents[2]
 compiler = sys.argv[2] if len(sys.argv) > 2 else "c++"
 config = (root / "src/config.cpp").read_text()
-http = (root / "src/confighttp.cpp").read_text()
 nvhttp = (root / "src/nvhttp.cpp").read_text()
 metrics = (root / "src/hardware_metrics.cpp").read_text()
 metrics_header = (root / "src/hardware_metrics.h").read_text()
@@ -56,7 +55,6 @@ hot_entry = between(config, "  void apply_config_now(const display_transition::b
 hot_install = between(config, "      auto install_effective_configuration = [&] {", "        if (sunshine.session_history_enabled")
 config_hot_policy = (function(config, "  bool is_restart_required_key(") +
                      function(config, "  bool can_hot_apply_during_session("))
-hot_policy = between(http, "    bool can_hot_apply_during_session(", "\n  }  // namespace")
 access = between(nvhttp, "    hardware_metrics::access_t hardware_metrics_access(", "    void write_hardware_metrics(")
 verified_access = (function(nvhttp, "    inline verified_client_t get_verified_cert(") +
                    function(nvhttp, "    inline PERM client_perm(") +
@@ -106,7 +104,7 @@ std::mutex g_apply_mutex;
 std::unordered_map<std::string, std::string> fixture_vars;
 ''' + state + getter + r'''
 struct sunshine_t {
-  std::string username, password, salt, config_file, cmd;
+  std::string config_file, cmd;
 ''' + defaults + r'''
 } sunshine;
 const sunshine_t default_sunshine;
@@ -177,7 +175,6 @@ void write_hardware_metrics(resp_https_t, const hardware_metrics::response_t &re
   last_response = result;
 }
 ''' + route_query + r'''
-''' + hot_policy + r'''
 
 void expect(config::hardware_metrics_settings_t expected) {
   const auto settings = config::get_hardware_metrics_settings();
@@ -291,9 +288,9 @@ int main() {
   expect({false, 1000});
   permissions_and_owner();
   query_authority_rechecks();
-  assert(can_hot_apply_during_session({"hardware_metrics"}));
-  assert(can_hot_apply_during_session({"hardware_metrics_interval"}));
-  assert(can_hot_apply_during_session({"realtime_stats_enabled"}));
+  assert(config::can_hot_apply_during_session({"hardware_metrics"}));
+  assert(config::can_hot_apply_during_session({"hardware_metrics_interval"}));
+  assert(config::can_hot_apply_during_session({"realtime_stats_enabled"}));
   for (int stage : {1, 2, 3, 4}) {
     overlap(stage, {{"hardware_metrics", "true"}, {"hardware_metrics_interval", "10000"}, {"realtime_stats_enabled", "false"}}, {true, 10000});
     overlap(stage, {{"hardware_metrics", "false"}, {"hardware_metrics_interval", "500"}}, {false, 500});

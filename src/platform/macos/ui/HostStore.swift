@@ -494,7 +494,6 @@ final class HostStore: ObservableObject {
     next.globalStateCmds = parsePrepList("globalStateCmds")
     next.serverCmds = parseServerCmds("serverCmds")
 
-    next.credentialsFile = s("credentialsFile")
     next.fileState = s("fileState")
     next.vibeshineFileState = s("vibeshineFileState")
     next.fileApps = s("fileApps")
@@ -568,8 +567,6 @@ final class HostStore: ObservableObject {
     next.upnp = b("upnp", false)
     next.enableDiscovery = b("enableDiscovery", true)
     next.enablePairing = b("enablePairing", true)
-    next.webUsername = s("webUsername")
-    next.originWebUiAllowed = s("originWebUiAllowed", "lan")
     next.bindAddress = s("bindAddress")
     next.externalIp = s("externalIp")
     next.pingTimeout = i("pingTimeout", 10000)
@@ -578,9 +575,6 @@ final class HostStore: ObservableObject {
     next.packetsize = i("packetsize", 0)
     next.lanEncryptionMode = i("lanEncryptionMode", 0)
     next.wanEncryptionMode = i("wanEncryptionMode", 1)
-    next.sessionTokenTtlSeconds = i("sessionTokenTtlSeconds", 7200)
-    next.rememberMeRefreshTokenTtlSeconds = i("rememberMeRefreshTokenTtlSeconds", 604800)
-    next.csrfAllowedOrigins = s("csrfAllowedOrigins")
 
     next.sessionHistoryEnabled = b("sessionHistoryEnabled", true)
     next.sessionHistoryTtlDays = i("sessionHistoryTtlDays", 0)
@@ -668,22 +662,6 @@ final class HostStore: ObservableObject {
       self.settings.allowOnLoginScreen = VibepolloHostBridge.shared().isAllowOnLoginScreenEnabled()
       self.settings.opensAtLogin = VibepolloHostBridge.shared().isOpenAtLoginEnabled()
     }
-  }
-
-  func updateWebCredentials(username: String, password: String) -> Bool {
-    let trimmedUser = username.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !trimmedUser.isEmpty, !password.isEmpty else {
-      return false
-    }
-    let ok = VibepolloHostBridge.shared().updateWebCredentials(
-      withUsername: trimmedUser,
-      password: password
-    )
-    if ok {
-      settings.webUsername = trimmedUser
-      loadSettings()
-    }
-    return ok
   }
 
   func reloadLogs() {

@@ -16,8 +16,6 @@ NS_ASSUME_NONNULL_BEGIN
 - (BOOL)isLoginWindowSession;
 - (NSString *)appVersion;
 - (NSString *)defaultHostName;
-- (NSString *)webConsoleURL;
-- (void)openWebConsoleInBrowser;
 
 // Dashboard & Live Sessions
 - (NSString *)fetchDashboardSnapshotJSON;
@@ -42,8 +40,6 @@ NS_ASSUME_NONNULL_BEGIN
 // Host Settings & System Actions
 - (NSString *)fetchSettingsJSON;
 - (NSDictionary<NSString *, id> *)saveSettingsWithJSON:(NSString *)patchJSON;
-- (BOOL)updateWebCredentialsWithUsername:(NSString *)username
-                                password:(NSString *)password;
 - (BOOL)isOpenAtLoginEnabled;
 - (BOOL)isAllowOnLoginScreenEnabled;
 - (BOOL)setOpenAtLogin:(BOOL)enabled;

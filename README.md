@@ -12,7 +12,7 @@ Forked from [Nonary/Vibepollo](https://github.com/Nonary/Vibepollo) (based on [A
 3. Launch **Vibepollo** and grant permissions in **System Settings → Privacy & Security**:
    * **Screen & System Audio Recording**
    * **Accessibility**
-4. Open `https://localhost:47990` (or click **Open Vibepollo** from the menu bar icon) to create your admin login and pair your client.
+4. Click the menu bar icon and select **Pair Device (PIN)...** (or **Settings...**) to pair your client.
    * *Client note*: On iPadOS / iOS, **VoidLink** is recommended (use **Trackpad / Mouse** mode for finger navigation, with automatic Apple Pencil mode sync and stylus protocol extensions).
 
 ---

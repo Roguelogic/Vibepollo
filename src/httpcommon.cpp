@@ -200,14 +200,10 @@ namespace {
 namespace http {
   using namespace std::literals;
   namespace fs = std::filesystem;
-  namespace pt = boost::property_tree;
-
-  int reload_user_creds(const std::string &file);
 
   std::string unique_id;
   uuid_util::uuid_t uuid;
   bool credentials_created_this_run = false;
-  net::net_e origin_web_ui_allowed;
 
 #ifdef _WIN32
   namespace { std::mutex shared_guid_mutex; std::string shared_virtual_display_guid; }
@@ -226,7 +222,6 @@ namespace http {
   int init() {
     ensure_curl_global_init();
     bool clean_slate = config::sunshine.flags[config::flag::FRESH_STATE];
-    origin_web_ui_allowed = net::from_enum_string(config::nvhttp.origin_web_ui_allowed);
 
     if (clean_slate) {
       uuid = uuid_util::uuid_t::generate();
@@ -242,128 +237,6 @@ namespace http {
         return -1;
       }
       credentials_created_this_run = !had_credential_material;
-    }
-    // Credential inspection precedes nvhttp pairing-state startup. Restore its
-    // snapshot here, before malformed state could abort startup or enable setup.
-    if (!clean_slate && !statefile::recover_credentials(config::sunshine.credentials_file)) {
-      BOOST_LOG(error) << "Credential state and its recovery copy are unavailable; refusing credential setup.";
-      return -1;
-    }
-    switch (user_creds_state(config::sunshine.credentials_file)) {
-      case creds_state::missing_file:
-        BOOST_LOG(info) << "Use the configuration API to set your new username and password before getting started";
-        break;
-      case creds_state::missing_fields:
-        BOOST_LOG(warning) << "Credential file is missing required fields; use the configuration API to set your username and password: "
-                           << config::sunshine.credentials_file;
-        break;
-      case creds_state::configured:
-        if (reload_user_creds(config::sunshine.credentials_file)) {
-          return -1;
-        }
-        break;
-      case creds_state::unreadable:
-      case creds_state::malformed:
-        BOOST_LOG(error) << "Credential file cannot be used; refusing to start configuration API credential setup from "
-                         << config::sunshine.credentials_file;
-        return -1;
-    }
-    return 0;
-  }
-
-  void refresh_origin_acl() {
-    origin_web_ui_allowed = net::from_enum_string(config::nvhttp.origin_web_ui_allowed);
-  }
-
-  int save_user_creds(const std::string &file, const std::string &username, const std::string &password, bool run_our_mouth) {
-    pt::ptree outputTree;
-
-    std::lock_guard<std::mutex> state_lock(statefile::state_mutex());
-
-    if (fs::exists(file)) {
-      try {
-        pt::read_json(file, outputTree);
-      } catch (std::exception &e) {
-        BOOST_LOG(error) << "Couldn't read user credentials: "sv << e.what();
-        return -1;
-      }
-    }
-
-    auto salt = crypto::rand_alphabet(16);
-    outputTree.put("username", username);
-    outputTree.put("salt", salt);
-    outputTree.put("password", util::hex(crypto::hash(password + salt)).to_string());
-    try {
-      statefile::write_json_atomic(file, outputTree);
-    } catch (std::exception &e) {
-      BOOST_LOG(error) << "error writing to the credentials file, perhaps try this again as an administrator? Details: "sv << e.what();
-      return -1;
-    }
-
-    BOOST_LOG(info) << "New credentials have been created"sv;
-    return 0;
-  }
-
-  creds_state user_creds_state(const std::string &file) {
-    pt::ptree inputTree;
-    std::lock_guard<std::mutex> state_lock(statefile::state_mutex());
-
-    std::error_code ec;
-    const bool exists = fs::exists(file, ec);
-    if (ec) {
-      BOOST_LOG(error) << "validating user credentials: unable to inspect "sv << file << ": "sv << ec.message();
-      return creds_state::unreadable;
-    }
-    if (!exists) {
-      return creds_state::missing_file;
-    }
-    if (!fs::is_regular_file(file, ec) || ec) {
-      if (ec) {
-        BOOST_LOG(error) << "validating user credentials: unable to inspect "sv << file << ": "sv << ec.message();
-      } else {
-        BOOST_LOG(error) << "validating user credentials: "sv << file << " is not a regular file"sv;
-      }
-      return creds_state::unreadable;
-    }
-
-    {
-      std::ifstream probe(file, std::ios::binary);
-      if (!probe.is_open()) {
-        BOOST_LOG(error) << "validating user credentials: unable to open "sv << file;
-        return creds_state::unreadable;
-      }
-    }
-
-    try {
-      pt::read_json(file, inputTree);
-    } catch (const pt::json_parser::json_parser_error &e) {
-      BOOST_LOG(error) << "validating user credentials: malformed JSON in "sv << file << ": "sv << e.what();
-      return creds_state::malformed;
-    } catch (std::exception &e) {
-      BOOST_LOG(error) << "validating user credentials: unable to read "sv << file << ": "sv << e.what();
-      return creds_state::unreadable;
-    }
-
-    if (inputTree.find("username") == inputTree.not_found() ||
-        inputTree.find("password") == inputTree.not_found() ||
-        inputTree.find("salt") == inputTree.not_found()) {
-      return creds_state::missing_fields;
-    }
-
-    return creds_state::configured;
-  }
-
-  int reload_user_creds(const std::string &file) {
-    pt::ptree inputTree;
-    std::lock_guard<std::mutex> state_lock(statefile::state_mutex());
-    try {
-      pt::read_json(file, inputTree);
-      config::sunshine.username = inputTree.get<std::string>("username");
-      config::sunshine.password = inputTree.get<std::string>("password");
-      config::sunshine.salt = inputTree.get<std::string>("salt");
-    } catch (std::exception &e) {
-      BOOST_LOG(error) << "loading user credentials: "sv << e.what();
-      return -1;
     }
     return 0;
   }
@@ -510,37 +383,6 @@ namespace http {
     std::string result(host);
     curl_free(host);
     curl_url_cleanup(curlu);
-    return result;
-  }
-
-  /**
-   * @brief Escape a string for safe cookie usage, percent-encoding unsafe characters.
-   * @param value The raw string to escape.
-   * @return The escaped string.
-   */
-  std::string cookie_escape(const std::string &value) {
-    char *out = curl_easy_escape(nullptr, value.c_str(), static_cast<int>(value.length()));
-    std::string result;
-    if (out) {
-      result.assign(out);
-      curl_free(out);
-    }
-    return result;
-  }
-
-  /**
-   * @brief Decode a percent-encoded cookie string.
-   * @param value The escaped cookie string.
-   * @return The original unescaped string.
-   */
-  std::string cookie_unescape(const std::string &value) {
-    int outlen = 0;
-    char *out = curl_easy_unescape(nullptr, value.c_str(), static_cast<int>(value.length()), &outlen);
-    std::string result;
-    if (out) {
-      result.assign(out, outlen);
-      curl_free(out);
-    }
     return result;
   }
 

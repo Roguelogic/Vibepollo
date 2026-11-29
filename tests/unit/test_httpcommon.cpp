@@ -13,18 +13,6 @@
 // local imports
 #include <src/http_policy.h>
 
-TEST(UserCredsStateTest, MalformedJsonIsNotMissingCredentials) {
-  EXPECT_EQ(http::policy::inspect_credentials("{not valid json"), http::policy::creds_state::malformed);
-}
-
-TEST(UserCredsStateTest, MissingRequiredFields) {
-  EXPECT_EQ(http::policy::inspect_credentials(R"({"username":"admin","password":"hash"})"), http::policy::creds_state::missing_fields);
-}
-
-TEST(UserCredsStateTest, Configured) {
-  EXPECT_EQ(http::policy::inspect_credentials(R"({"username":"admin","password":"hash","salt":"salt"})"), http::policy::creds_state::configured);
-}
-
 struct UrlEscapeTest: testing::TestWithParam<std::tuple<std::string, std::string>> {};
 
 TEST_P(UrlEscapeTest, Run) {
@@ -95,38 +83,3 @@ TEST(DownloadFileTest, RejectsFailedResponseBeforeWriting) {
   EXPECT_FALSE(http::policy::download(client, sink, "https://example.test/data", "hello.txt", 6));
   EXPECT_TRUE(sink.path.empty());
 }
-
-// Tests for cookie escaping and unescaping
-struct CookieEscapeTest: testing::TestWithParam<std::tuple<std::string, std::string>> {};
-
-TEST_P(CookieEscapeTest, Escape) {
-  const auto &[input, expected] = GetParam();
-  ASSERT_EQ(http::policy::percent_encode(input), expected);
-}
-
-INSTANTIATE_TEST_SUITE_P(
-  CookieEscapeTests,
-  CookieEscapeTest,
-  testing::Values(
-    std::make_tuple("simpleToken123", "simpleToken123"),
-    std::make_tuple("token with spaces", "token%20with%20spaces"),
-    std::make_tuple("symbols&=%\"", "symbols%26%3D%25%22")
-  )
-);
-
-struct CookieUnescapeTest: testing::TestWithParam<std::tuple<std::string, std::string>> {};
-
-TEST_P(CookieUnescapeTest, Unescape) {
-  const auto &[expected, input] = GetParam();
-  ASSERT_EQ(http::policy::percent_decode(input), expected);
-}
-
-INSTANTIATE_TEST_SUITE_P(
-  CookieUnescapeTests,
-  CookieUnescapeTest,
-  testing::Values(
-    std::make_tuple("simpleToken123", "simpleToken123"),
-    std::make_tuple("token with spaces", "token%20with%20spaces"),
-    std::make_tuple("symbols&=%\"", "symbols%26%3D%25%22")
-  )
-);

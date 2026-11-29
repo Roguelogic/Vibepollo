@@ -514,7 +514,6 @@ struct GeneralAdvancedSheet: View {
   @Environment(\.dismiss) private var dismiss
   private var l10n: L10n { store.l10n }
 
-  @ViewState private var credentialsFile: String = ""
   @ViewState private var fileState: String = ""
   @ViewState private var vibeshineFileState: String = ""
   @ViewState private var fileApps: String = ""
@@ -550,7 +549,6 @@ struct GeneralAdvancedSheet: View {
         }
 
         Section(l10n.pick("구성 파일 및 TLS 인증서 경로 (비워 두면 기본 경로)", "Config & Certificate File Paths")) {
-          pathRow(l10n.pick("계정 자격증명 파일", "Credentials File"), text: $credentialsFile)
           pathRow(l10n.pick("호스트 상태 파일", "State File"), text: $fileState)
           pathRow(l10n.pick("클라이언트 상태 파일", "Client State File"), text: $vibeshineFileState)
           pathRow(l10n.pick("앱 카탈로그 (apps.json)", "Apps File"), text: $fileApps)
@@ -574,9 +572,8 @@ struct GeneralAdvancedSheet: View {
         }
       }
     }
-    .frame(width: 520, height: 470)
+    .frame(width: 520, height: 440)
     .onAppear {
-      credentialsFile = store.settings.credentialsFile
       fileState = store.settings.fileState
       vibeshineFileState = store.settings.vibeshineFileState
       fileApps = store.settings.fileApps
@@ -610,7 +607,6 @@ struct GeneralAdvancedSheet: View {
         patch[key] = trimmed
       }
     }
-    check("credentials_file", credentialsFile, &store.settings.credentialsFile)
     check("file_state", fileState, &store.settings.fileState)
     check("vibeshine_file_state", vibeshineFileState, &store.settings.vibeshineFileState)
     check("file_apps", fileApps, &store.settings.fileApps)

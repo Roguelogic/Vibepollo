@@ -9,9 +9,6 @@ foreach(dep ${SUNSHINE_TARGET_DEPENDENCIES})
     add_dependencies(sunshine ${dep})
 endforeach()
 
-include(${CMAKE_MODULE_PATH}/targets/web.cmake)
-add_dependencies(sunshine web_ui)
-
 include(${CMAKE_MODULE_PATH}/targets/unix.cmake)
 include(${CMAKE_MODULE_PATH}/targets/macos.cmake)
 

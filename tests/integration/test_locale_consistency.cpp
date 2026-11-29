@@ -1,6 +1,6 @@
 /**
  * @file tests/integration/test_locale_consistency.cpp
- * @brief Verify backend locale allowlist covers native macOS UI locales and lightweight web assets exist.
+ * @brief Verify backend locale allowlist covers native macOS UI locales and tray icons exist.
  */
 #include "../tests_common.h"
 
@@ -45,17 +45,12 @@ TEST(LocaleConsistency, BackendLocalesCoverNativeMacOSLocales) {
   EXPECT_TRUE(config_locales.contains("ko"));
 }
 
-TEST(LocaleConsistency, LightweightWebConsoleAndTrayIconsExist) {
+TEST(LocaleConsistency, TrayIconsExist) {
   const std::vector<fs::path> required_files {
-    "src_assets/common/assets/web/index.html",
-    "src_assets/common/assets/web/assets/app.js",
-    "src_assets/common/assets/web/assets/style.css",
-    "src_assets/common/assets/web/images/logo-apollo.svg",
-    "src_assets/common/assets/web/images/apollo-playing.svg",
-    "src_assets/common/assets/web/images/apollo-pausing.svg",
-    "src_assets/common/assets/web/images/apollo-locked.svg",
-    "src_assets/common/assets/web/images/logo-apollo-45.png",
-    "src_assets/common/assets/web/images/apollo.ico",
+    "src_assets/common/assets/images/logo-apollo.svg",
+    "src_assets/common/assets/images/apollo-playing.svg",
+    "src_assets/common/assets/images/apollo-pausing.svg",
+    "src_assets/common/assets/images/apollo-locked.svg",
   };
   for (const auto &path : required_files) {
     EXPECT_TRUE(fs::is_regular_file(path)) << "Missing required asset: " << path;

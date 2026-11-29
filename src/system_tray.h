@@ -81,7 +81,7 @@ namespace system_tray {
     update_tray_launch_error(std::string app_name, int exit_code);
 
   /**
-   * @brief Spawns a notification for PIN Pairing. Clicking it opens the PIN Web UI Page
+   * @brief Spawns a notification for PIN Pairing. Clicking it opens the native Devices view.
    */
   void update_tray_require_pin();
 
@@ -90,7 +90,7 @@ namespace system_tray {
   void update_tray_client_connected(std::string client_name);
   /**
    * @brief Spawns a notification when ViGEm is missing.
-   * Clicking it opens the Web UI Dashboard for more information.
+   * Clicking it opens the native Settings window for more information.
    */
   void update_tray_vigem_missing();
 #if defined(__APPLE__) || defined(__MACH__)

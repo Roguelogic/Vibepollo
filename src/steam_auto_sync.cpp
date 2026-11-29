@@ -1,7 +1,7 @@
 /** @file src/steam_auto_sync.cpp */
 #include "steam_auto_sync.h"
 
-#include "confighttp.h"
+#include "apps_store.h"
 #include "file_handler.h"
 #include "logging.h"
 #include "platform/common.h"
@@ -91,7 +91,7 @@ namespace platf::steam::autosync {
                     settings.include_tools
                   );
                   platf::steam::artwork::prepare(games, platf::appdata());
-                  std::lock_guard apps_lock {confighttp::apps_file_mutex()};
+                  std::lock_guard apps_lock {apps_store::apps_file_mutex()};
                   const auto text = file_handler::read_file(config::stream.file_apps.c_str());
                   if (!text.empty()) {
                     auto root = nlohmann::json::parse(text);
@@ -103,7 +103,7 @@ namespace platf::steam::autosync {
                       settings.include_tools,
                       settings.sync_all_installed ? "installed" : "recent"
                     );
-                    if (changed && !confighttp::refresh_client_apps_cache(root)) {
+                    if (changed && !apps_store::refresh_client_apps_cache(root)) {
                       BOOST_LOG(warning) << "Steam auto-sync could not save applications";
                     } else {
                       previous_fingerprint = fingerprint;

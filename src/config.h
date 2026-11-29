@@ -37,10 +37,6 @@ namespace config {
   // when a stream is active, we defer some settings until all sessions end
   inline std::unordered_map<std::string, std::string> pending_config_settings;
 
-  inline constexpr std::array redacted_config = {
-    "csrf_allowed_origins"
-  };
-
   void log_config_settings(const std::unordered_map<std::string, std::string> &vars, bool save);
 
   struct video_t {
@@ -252,10 +248,6 @@ namespace config {
   };
 
   struct nvhttp_t {
-    // Could be any of the following values:
-    // pc|lan|wan
-    std::string origin_web_ui_allowed;
-
     std::string pkey;
     std::string cert;
 
@@ -427,11 +419,6 @@ namespace config {
     std::string locale;
     int min_log_level;
     std::bitset<flag::FLAG_SIZE> flags;
-    std::string credentials_file;
-
-    std::string username;
-    std::string password;
-    std::string salt;
 
     std::string config_file;
 
@@ -452,17 +439,14 @@ namespace config {
     std::vector<prep_cmd_t> prep_cmds;
     std::vector<prep_cmd_t> state_cmds;
     std::vector<server_cmd_t> server_cmds;
-    std::chrono::seconds session_token_ttl;  ///< Session token time-to-live (seconds)
-    std::chrono::seconds remember_me_refresh_token_ttl;  ///< Trusted device (remember-me) refresh TTL
     // Interval in seconds between automatic update checks (0 disables periodic checks)
     int update_check_interval_seconds {86400};
     bool session_history_enabled {true};  ///< Persist stream/session history to SQLite
     int session_history_ttl_days {0};  ///< Delete ended sessions older than this many days (0 disables age pruning)
     int session_history_db_size_limit_mb {0};  ///< Approximate live DB quota in MiB (0 disables size pruning)
-    std::vector<std::string> csrf_allowed_origins;
     bool hardware_metrics {false};  ///< Allow paired streaming clients to request hardware metrics
     int hardware_metrics_interval {1000};  ///< Minimum client sample interval, in milliseconds
-    bool realtime_stats_enabled {true};  ///< Sample live host stats (CPU/GPU/RAM/VRAM) for the web UI
+    bool realtime_stats_enabled {true};  ///< Sample live host stats (CPU/GPU/RAM/VRAM) for native diagnostics
     int realtime_stats_poll_interval_ms {2000};  ///< Host stats sampler interval in milliseconds
     bool lid_close_ends_streams {true};  ///< macOS: end streams when a MacBook's lid closes, even if the Mac stays awake.
     bool auto_download_updates {true};  ///< Automatically download available updates in the background.

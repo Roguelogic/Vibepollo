@@ -201,7 +201,7 @@ namespace session_history {
 
   void record_event(const std::string &uuid, const std::string &event_type, const std::string &payload = "");
 
-  // ── Read API (called from confighttp.cpp) ──────────────────────────
+  // ── Read API (called from native Settings UI) ──────────────────────
 
   std::vector<session_summary_t> list_sessions(int limit = 25, int offset = 0);
   std::optional<session_detail_t> get_session_detail(const std::string &uuid, bool include_all = false);

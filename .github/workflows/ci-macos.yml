@@ -205,7 +205,7 @@ jobs:
           MATRIX_NAME: ${{ matrix.name }}
         run: |
           # Check the packaged app, not the build tree: its signature, the oldest macOS it
-          # supports, and that it starts and serves its web UI and serverinfo.
+          # supports, and that it starts and serves serverinfo.
           dmg="artifacts/Vibepollo-${MATRIX_NAME}.dmg"
           mnt="$(mktemp -d)"
           pid=""
@@ -250,7 +250,7 @@ jobs:
           pid=$!
           started=false
           for _ in $(seq 1 60); do
-            if curl --max-time 2 -skf -o /dev/null https://localhost:47990/ && curl --max-time 2 -sf -o /dev/null http://localhost:47989/serverinfo; then
+            if curl --max-time 2 -sf -o /dev/null http://localhost:47989/serverinfo; then
               started=true
               break
             fi
@@ -260,11 +260,11 @@ jobs:
           cleanup
           trap - EXIT
           if [[ "${started}" != "true" ]]; then
-            echo "Vibepollo didn't serve its web UI and serverinfo. Its output:"
+            echo "Vibepollo didn't serve serverinfo. Its output:"
             cat smoke.log
             exit 1
           fi
-          echo "Vibepollo started and served its web UI and serverinfo."
+          echo "Vibepollo started and served serverinfo."
 
       - name: Submit for notarization
         id: notarize_submit

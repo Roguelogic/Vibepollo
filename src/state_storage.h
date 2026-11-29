@@ -91,9 +91,6 @@ namespace statefile {
    */
   void repair_config_permissions();
 
-  /** Restore the configured credential file before HTTP initialization. Locks state_mutex(). */
-  bool recover_credentials(const std::string &path);
-
   void migrate_recent_state_keys();
 
   /**

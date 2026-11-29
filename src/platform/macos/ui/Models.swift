@@ -406,7 +406,6 @@ struct HostSettingsState: Equatable {
   var globalStateCmds: [StreamAppPrepCmd] = []
   var serverCmds: [ServerCommandEntry] = []
 
-  var credentialsFile: String = ""
   var fileState: String = ""
   var vibeshineFileState: String = ""
   var fileApps: String = ""
@@ -487,8 +486,6 @@ struct HostSettingsState: Equatable {
   var upnp: Bool = false
   var enableDiscovery: Bool = true
   var enablePairing: Bool = true
-  var webUsername: String = ""
-  var originWebUiAllowed: String = "lan"
   var bindAddress: String = ""
   var externalIp: String = ""
   var pingTimeout: Int = 10000
@@ -497,9 +494,6 @@ struct HostSettingsState: Equatable {
   var packetsize: Int = 0
   var lanEncryptionMode: Int = 0
   var wanEncryptionMode: Int = 1
-  var sessionTokenTtlSeconds: Int = 7200
-  var rememberMeRefreshTokenTtlSeconds: Int = 604800
-  var csrfAllowedOrigins: String = ""
 
   var sessionHistoryEnabled: Bool = true
   var sessionHistoryTtlDays: Int = 0

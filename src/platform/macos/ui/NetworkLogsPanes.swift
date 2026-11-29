@@ -5,7 +5,6 @@ import SwiftUI
 
 struct NetworkSystemPane: View {
   @ObservedObject var store: HostStore
-  @ViewState private var showCredentialsSheet = false
   @ViewState private var showAdvancedSheet = false
   private var l10n: L10n { store.l10n }
 
@@ -47,47 +46,6 @@ struct NetworkSystemPane: View {
         }
       }
 
-      Section(l10n.pick("원격 웹 콘솔", "Web Console")) {
-        LabeledContent {
-          Button(l10n.pick("브라우저에서 열기 ↗", "Open in Browser ↗")) {
-            VibepolloHostBridge.shared().openWebConsoleInBrowser()
-          }
-        } label: {
-          SettingsRowLabel(
-            title: l10n.pick("웹 콘솔 주소", "Console Address"),
-            subtitle: VibepolloHostBridge.shared().webConsoleURL()
-          )
-        }
-
-        Picker(
-          l10n.pick("웹 콘솔 접속 허용 범위", "Web UI Access Scope"),
-          selection: Binding(
-            get: { store.settings.originWebUiAllowed },
-            set: { v in
-              store.settings.originWebUiAllowed = v
-              store.patchSettings(["origin_web_ui_allowed": v])
-            }
-          )
-        ) {
-          Text(l10n.pick("이 Mac에서만 (localhost)", "This Mac Only (localhost)")).tag("pc")
-          Text(l10n.pick("로컬 네트워크 허용 (LAN)", "Local Network (LAN)")).tag("lan")
-          Text(l10n.pick("외부 네트워크 포함 전체 (WAN)", "All Networks (WAN)")).tag("wan")
-        }
-
-        LabeledContent {
-          Button(l10n.pick("비밀번호 재설정...", "Reset Password...")) {
-            showCredentialsSheet = true
-          }
-        } label: {
-          SettingsRowLabel(
-            title: l10n.pick("관리자 계정 및 비밀번호", "Administrator Credentials"),
-            subtitle: store.settings.webUsername.isEmpty
-              ? l10n.pick("웹 콘솔 로그인 계정을 설정하거나 재설정합니다.", "Set or reset the login credentials for the web console.")
-              : l10n.pick("현재 계정: \(store.settings.webUsername)", "Username: \(store.settings.webUsername)")
-          )
-        }
-      }
-
       Section(l10n.pick("진단 및 기록", "Diagnostics & History")) {
         SettingsDrillInRow(
           title: l10n.pick("시스템 로그", "System Logs"),
@@ -112,113 +70,14 @@ struct NetworkSystemPane: View {
         } label: {
           SettingsRowLabel(
             title: l10n.pick("포트 · 스트림 암호화 · IP 및 타임아웃", "Ports, Stream Encryption, IP & Timeouts"),
-            subtitle: l10n.pick("기본 포트(\(store.settings.port)), UPnP, LAN/WAN 암호화, 바인딩 IP 및 세션 보안 시간을 설정합니다.", "Configure base port (\(store.settings.port)), UPnP, LAN/WAN encryption, bind IP, and timeouts.")
+            subtitle: l10n.pick("기본 포트(\(store.settings.port)), UPnP, LAN/WAN 암호화, 바인딩 IP 및 전송 타임아웃을 설정합니다.", "Configure base port (\(store.settings.port)), UPnP, LAN/WAN encryption, bind IP, and transport timeouts.")
           )
         }
       }
     }
     .vibepolloSettingsForm()
-    .sheet(isPresented: $showCredentialsSheet) {
-      WebCredentialsSheet(store: store, initialUsername: store.settings.webUsername)
-    }
     .sheet(isPresented: $showAdvancedSheet) {
       NetworkAdvancedSheet(store: store)
-    }
-  }
-}
-
-private struct WebCredentialsSheet: View {
-  @ObservedObject var store: HostStore
-  @ViewState private var username: String
-  @ViewState private var password: String = ""
-  @ViewState private var confirmPassword: String = ""
-  @ViewState private var errorText: String? = nil
-  @Environment(\.dismiss) private var dismiss
-
-  init(store: HostStore, initialUsername: String) {
-    self.store = store
-    self._username = ViewState(wrappedValue: initialUsername.isEmpty ? "admin" : initialUsername)
-  }
-
-  private var l10n: L10n { store.l10n }
-  private var trimmedUsername: String {
-    username.trimmingCharacters(in: .whitespacesAndNewlines)
-  }
-  private var canSave: Bool {
-    !trimmedUsername.isEmpty && password.count >= 4 && password == confirmPassword
-  }
-
-  var body: some View {
-    NavigationStack {
-      Form {
-        Section {
-          LabeledContent(l10n.pick("사용자 이름", "Username")) {
-            TextField("", text: $username, prompt: Text("admin"))
-              .labelsHidden()
-              .multilineTextAlignment(.trailing)
-              .frame(width: 210)
-          }
-
-          LabeledContent(l10n.pick("새 비밀번호", "New Password")) {
-            SecureField("", text: $password, prompt: Text(l10n.pick("4자 이상", "At least 4 characters")))
-              .labelsHidden()
-              .multilineTextAlignment(.trailing)
-              .frame(width: 210)
-          }
-
-          LabeledContent(l10n.pick("비밀번호 확인", "Verify Password")) {
-            SecureField("", text: $confirmPassword, prompt: Text(l10n.pick("다시 입력", "Re-enter password")))
-              .labelsHidden()
-              .multilineTextAlignment(.trailing)
-              .frame(width: 210)
-              .onSubmit {
-                if canSave { submit() }
-              }
-          }
-        } footer: {
-          if !confirmPassword.isEmpty && password != confirmPassword {
-            Text(l10n.pick("입력한 비밀번호가 서로 일치하지 않습니다.", "Passwords do not match."))
-              .font(.system(size: 11.5))
-              .foregroundStyle(.red)
-          }
-        }
-
-        if let errorText {
-          Section {
-            Label(errorText, systemImage: "exclamationmark.triangle.fill")
-              .font(.system(size: 11.5))
-              .foregroundStyle(.red)
-          }
-        }
-      }
-      .vibepolloSheetForm()
-      .navigationTitle(l10n.pick("웹 콘솔 비밀번호 재설정", "Reset Web Console Password"))
-      .toolbarTitleDisplayMode(.inline)
-      .toolbar {
-        ToolbarItem(placement: .cancellationAction) {
-          Button(l10n.pick("취소", "Cancel")) {
-            dismiss()
-          }
-          .keyboardShortcut(.cancelAction)
-        }
-        ToolbarItem(placement: .confirmationAction) {
-          Button(l10n.pick("저장", "Save")) {
-            submit()
-          }
-          .keyboardShortcut(.defaultAction)
-          .buttonStyle(.borderedProminent)
-          .disabled(!canSave)
-        }
-      }
-    }
-    .frame(width: 430, height: errorText == nil ? 240 : 290)
-  }
-
-  private func submit() {
-    if store.updateWebCredentials(username: trimmedUsername, password: password) {
-      dismiss()
-    } else {
-      errorText = l10n.pick("계정 정보를 저장하지 못했습니다.", "Failed to save credentials.")
     }
   }
 }
@@ -411,9 +270,6 @@ struct NetworkAdvancedSheet: View {
   @ViewState private var controlTimeoutDraft: Int = 0
   @ViewState private var pacingCapDraft: Int = 0
   @ViewState private var packetSizeDraft: Int = 1392
-  @ViewState private var sessionTtlDraft: Int = 7200
-  @ViewState private var rememberTtlDraft: Int = 604800
-  @ViewState private var csrfOriginsDraft: String = ""
 
   var body: some View {
     NavigationStack {
@@ -429,7 +285,7 @@ struct NetworkAdvancedSheet: View {
           } label: {
             SettingsRowLabel(
               title: l10n.pick("기본 포트 번호", "Base Port"),
-              subtitle: l10n.pick("HTTPS \(portDraft - 5) · HTTP \(portDraft) · Web \(portDraft + 1) · RTSP \(portDraft + 21) · UDP \(portDraft + 9)–\(portDraft + 11)", "HTTPS \(portDraft - 5) · HTTP \(portDraft) · Web \(portDraft + 1) · RTSP \(portDraft + 21) · UDP \(portDraft + 9)–\(portDraft + 11)")
+              subtitle: l10n.pick("HTTPS \(portDraft - 5) · HTTP \(portDraft) · RTSP \(portDraft + 21) · UDP \(portDraft + 9)–\(portDraft + 11)", "HTTPS \(portDraft - 5) · HTTP \(portDraft) · RTSP \(portDraft + 21) · UDP \(portDraft + 9)–\(portDraft + 11)")
             )
           }
 
@@ -544,38 +400,9 @@ struct NetworkAdvancedSheet: View {
               .onSubmit(commitFields)
           }
         }
-
-        Section(l10n.pick("웹 콘솔 세션 보안", "Web Session Security")) {
-          LabeledContent(l10n.pick("세션 토큰 만료 시간 (초)", "Session Token TTL (s)")) {
-            TextField("", value: $sessionTtlDraft, format: .number.grouping(.never))
-              .labelsHidden()
-              .font(.system(size: 12, design: .monospaced))
-              .multilineTextAlignment(.trailing)
-              .frame(width: 110)
-              .onSubmit(commitFields)
-          }
-
-          LabeledContent(l10n.pick("로그인 유지 토큰 만료 (초)", "Remember-Me TTL (s)")) {
-            TextField("", value: $rememberTtlDraft, format: .number.grouping(.never))
-              .labelsHidden()
-              .font(.system(size: 12, design: .monospaced))
-              .multilineTextAlignment(.trailing)
-              .frame(width: 110)
-              .onSubmit(commitFields)
-          }
-
-          LabeledContent(l10n.pick("추가 허용 CSRF 출처", "Allowed CSRF Origins")) {
-            TextField("", text: $csrfOriginsDraft, prompt: Text("https://..."))
-              .labelsHidden()
-              .font(.system(size: 12, design: .monospaced))
-              .multilineTextAlignment(.trailing)
-              .frame(width: 200)
-              .onSubmit(commitFields)
-          }
-        }
       }
       .vibepolloSheetForm()
-      .navigationTitle(l10n.pick("고급 네트워크 및 보안 옵션", "Advanced Network & Security"))
+      .navigationTitle(l10n.pick("고급 네트워크 옵션", "Advanced Network Options"))
       .toolbarTitleDisplayMode(.inline)
       .toolbar {
         ToolbarItem(placement: .confirmationAction) {
@@ -589,7 +416,7 @@ struct NetworkAdvancedSheet: View {
         }
       }
     }
-    .frame(width: 520, height: 500)
+    .frame(width: 520, height: 420)
     .onAppear {
       portDraft = store.settings.port
       bindAddressDraft = store.settings.bindAddress
@@ -598,9 +425,6 @@ struct NetworkAdvancedSheet: View {
       controlTimeoutDraft = store.settings.controlPeerTimeout
       pacingCapDraft = store.settings.pacingMaxBitrateKbps
       packetSizeDraft = store.settings.packetsize
-      sessionTtlDraft = store.settings.sessionTokenTtlSeconds
-      rememberTtlDraft = store.settings.rememberMeRefreshTokenTtlSeconds
-      csrfOriginsDraft = store.settings.csrfAllowedOrigins
     }
     .onDisappear {
       commitFields()
@@ -642,21 +466,6 @@ struct NetworkAdvancedSheet: View {
     if ps != store.settings.packetsize {
       store.settings.packetsize = ps
       patch["packetsize"] = ps
-    }
-    let sttl = max(60, sessionTtlDraft)
-    if sttl != store.settings.sessionTokenTtlSeconds {
-      store.settings.sessionTokenTtlSeconds = sttl
-      patch["session_token_ttl_seconds"] = sttl
-    }
-    let rttl = max(60, rememberTtlDraft)
-    if rttl != store.settings.rememberMeRefreshTokenTtlSeconds {
-      store.settings.rememberMeRefreshTokenTtlSeconds = rttl
-      patch["remember_me_refresh_token_ttl_seconds"] = rttl
-    }
-    let csrf = csrfOriginsDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-    if csrf != store.settings.csrfAllowedOrigins {
-      store.settings.csrfAllowedOrigins = csrf
-      patch["csrf_allowed_origins"] = csrf
     }
     if !patch.isEmpty {
       store.patchSettings(patch)

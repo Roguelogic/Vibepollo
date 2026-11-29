@@ -26,9 +26,9 @@
 #include "misc.h"
 #include "virtual_display.h"
 #include "vt_encoder.h"
+#include "src/apps_store.h"
 #include "src/config.h"
 #include "src/config_steam.h"
-#include "src/confighttp.h"
 #include "src/crypto.h"
 #include "src/entry_handler.h"
 #include "src/file_handler.h"
@@ -375,14 +375,6 @@ extern "C" void vibepollo_register_macos_native_ui(void) {
   return to_nsstring(ec ? "Mac" : hn);
 }
 
-- (NSString *)webConsoleURL {
-  return to_nsstring(confighttp::get_web_ui_url());
-}
-
-- (void)openWebConsoleInBrowser {
-  platf::open_url(confighttp::get_web_ui_url());
-}
-
 - (NSString *)fetchDashboardSnapshotJSON {
   nlohmann::json out;
   out["version"] = PROJECT_VERSION;
@@ -686,7 +678,7 @@ extern "C" void vibepollo_register_macos_native_ui(void) {
 
 - (NSString *)fetchAppsJSON {
   try {
-    std::lock_guard apps_lock {confighttp::apps_file_mutex()};
+    std::lock_guard apps_lock {apps_store::apps_file_mutex()};
     const std::string content = file_handler::read_file(config::stream.file_apps.c_str());
     nlohmann::json file_tree = content.empty() ? nlohmann::json::object() : nlohmann::json::parse(content);
     nlohmann::json out = nlohmann::json::array();
@@ -764,7 +756,7 @@ extern "C" void vibepollo_register_macos_native_ui(void) {
       return NO;
     }
 
-    std::lock_guard apps_lock {confighttp::apps_file_mutex()};
+    std::lock_guard apps_lock {apps_store::apps_file_mutex()};
     const std::string content = file_handler::read_file(config::stream.file_apps.c_str());
     nlohmann::json file_tree = content.empty() ? nlohmann::json {{"apps", nlohmann::json::array()}}
                                                : nlohmann::json::parse(content);
@@ -857,7 +849,7 @@ extern "C" void vibepollo_register_macos_native_ui(void) {
       apps_node.push_back(std::move(entry));
     }
 
-    confighttp::refresh_client_apps_cache(file_tree);
+    apps_store::refresh_client_apps_cache(file_tree);
     return YES;
   } catch (const std::exception &e) {
     if (errorMessage) *errorMessage = to_nsstring(e.what());
@@ -871,7 +863,7 @@ extern "C" void vibepollo_register_macos_native_ui(void) {
     return NO;
   }
   try {
-    std::lock_guard apps_lock {confighttp::apps_file_mutex()};
+    std::lock_guard apps_lock {apps_store::apps_file_mutex()};
     const std::string content = file_handler::read_file(config::stream.file_apps.c_str());
     nlohmann::json file_tree = nlohmann::json::parse(content);
     if (!file_tree.contains("apps") || !file_tree["apps"].is_array()) {
@@ -891,7 +883,7 @@ extern "C" void vibepollo_register_macos_native_ui(void) {
       return NO;
     }
     file_tree["apps"] = std::move(next_apps);
-    confighttp::refresh_client_apps_cache(file_tree);
+    apps_store::refresh_client_apps_cache(file_tree);
     return YES;
   } catch (const std::exception &e) {
     BOOST_LOG(warning) << "Native deleteAppWithUUID failed: " << e.what();
@@ -951,7 +943,6 @@ extern "C" void vibepollo_register_macos_native_ui(void) {
   }
   out["serverCmds"] = std::move(srv_arr);
 
-  out["credentialsFile"] = file_vars.contains("credentials_file") ? file_vars["credentials_file"] : "";
   out["fileState"] = file_vars.contains("file_state") ? file_vars["file_state"] : "";
   out["vibeshineFileState"] = file_vars.contains("vibeshine_file_state") ? file_vars["vibeshine_file_state"] : "";
   out["fileApps"] = file_vars.contains("file_apps") ? file_vars["file_apps"] : "";
@@ -1046,8 +1037,6 @@ extern "C" void vibepollo_register_macos_native_ui(void) {
                 (file_vars["upnp"] == "true" || file_vars["upnp"] == "enabled" || file_vars["upnp"] == "1");
   out["enableDiscovery"] = config::sunshine.enable_discovery;
   out["enablePairing"] = config::sunshine.enable_pairing;
-  out["webUsername"] = config::sunshine.username;
-  out["originWebUiAllowed"] = config::nvhttp.origin_web_ui_allowed.empty() ? "lan" : config::nvhttp.origin_web_ui_allowed;
   out["bindAddress"] = config::sunshine.bind_address;
   out["externalIp"] = config::nvhttp.external_ip;
   out["pingTimeout"] = static_cast<int>(config::stream.ping_timeout.count());
@@ -1056,9 +1045,6 @@ extern "C" void vibepollo_register_macos_native_ui(void) {
   out["packetsize"] = config::stream.packetsize;
   out["lanEncryptionMode"] = config::stream.lan_encryption_mode;
   out["wanEncryptionMode"] = config::stream.wan_encryption_mode;
-  out["sessionTokenTtlSeconds"] = static_cast<int>(config::sunshine.session_token_ttl.count());
-  out["rememberMeRefreshTokenTtlSeconds"] = static_cast<int>(config::sunshine.remember_me_refresh_token_ttl.count());
-  out["csrfAllowedOrigins"] = file_vars.contains("csrf_allowed_origins") ? file_vars["csrf_allowed_origins"] : "";
 
   out["sessionHistoryEnabled"] = config::sunshine.session_history_enabled;
   out["sessionHistoryTtlDays"] = config::sunshine.session_history_ttl_days;
@@ -1163,19 +1149,6 @@ extern "C" void vibepollo_register_macos_native_ui(void) {
     BOOST_LOG(warning) << "Native saveSettingsWithJSON failed: " << e.what();
     return @{@"status": @NO};
   }
-}
-
-- (BOOL)updateWebCredentialsWithUsername:(NSString *)username
-                                password:(NSString *)password {
-  const std::string user = username.UTF8String ?: "";
-  const std::string pass = password.UTF8String ?: "";
-  if (user.empty() || pass.empty() || config::sunshine.credentials_file.empty()) {
-    return NO;
-  }
-  if (http::save_user_creds(config::sunshine.credentials_file, user, pass) != 0) {
-    return NO;
-  }
-  return http::reload_user_creds(config::sunshine.credentials_file) == 0 ? YES : NO;
 }
 
 - (BOOL)isOpenAtLoginEnabled {
@@ -1310,7 +1283,7 @@ extern "C" void vibepollo_register_macos_native_ui(void) {
       return NO;
     }
     const auto path = config::stream.file_apps;
-    std::lock_guard apps_lock {confighttp::apps_file_mutex()};
+    std::lock_guard apps_lock {apps_store::apps_file_mutex()};
     const auto text = file_handler::read_file(path.c_str());
     nlohmann::json root = text.empty() ? nlohmann::json {{"apps", nlohmann::json::array()}}
                                        : nlohmann::json::parse(text);
@@ -1333,7 +1306,7 @@ extern "C" void vibepollo_register_macos_native_ui(void) {
           config::steam.include_tools,
           config::steam.sync_all_installed ? "installed" : "recent"
         )) {
-      confighttp::refresh_client_apps_cache(root);
+      apps_store::refresh_client_apps_cache(root);
     }
     return YES;
   } catch (const std::exception &e) {

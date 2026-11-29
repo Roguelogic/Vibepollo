@@ -20,7 +20,6 @@
 #include <thread>
 
 // local includes
-#include "confighttp.h"
 #include "entry_handler.h"
 #include "globals.h"
 #include "host_stats.h"
@@ -232,9 +231,6 @@ namespace {
 }  // namespace
 
 std::map<std::string_view, std::function<int(const char *name, int argc, char **argv)>> cmd_to_func {
-  {"creds"sv, [](const char *name, int argc, char **argv) {
-     return args::creds(name, argc, argv);
-   }},
   {"help"sv, [](const char *name, int argc, char **argv) {
      return args::help(name);
    }},
@@ -1185,14 +1181,10 @@ int main(int argc, char *argv[]) {
   }
 #endif
 
-  std::thread configThread {confighttp::start};
-
   // Produce the capability cache before discovery can advertise the service
-  // or GameStream discovery/launch can observe it. The config UI remains
-  // available while the bounded synthetic probe runs.
+  // or GameStream discovery/launch can observe it.
   startup_probe();
   if (shutdown_event->peek()) {
-    configThread.join();
     return lifetime::desired_exit_code;
   }
 
@@ -1208,9 +1200,7 @@ int main(int argc, char *argv[]) {
     upnp_unmap = upnp::start();
   });
 
-  // FIXME: Temporary workaround: Simple-Web_server needs to be updated or replaced
   if (shutdown_event->peek()) {
-    configThread.join();
     return lifetime::desired_exit_code;
   }
 
@@ -1354,8 +1344,6 @@ int main(int argc, char *argv[]) {
 
   shutdown_phase_state.set(shutdown_phase::phase_e::http_thread_join);
   httpThread.join();
-  shutdown_phase_state.set(shutdown_phase::phase_e::config_thread_join);
-  configThread.join();
   shutdown_phase_state.set(shutdown_phase::phase_e::rtsp_thread_join);
   rtspThread.join();
 
@@ -1410,5 +1398,10 @@ int main(int argc, char *argv[]) {
   session_history_shutdown_guard.disable();
 
   shutdown_phase_state.set(shutdown_phase::phase_e::main_cleanup_return);
+#ifdef __APPLE__
+  if (lifetime::desired_exit_code == 0) {
+    platf::mark_clean_shutdown();
+  }
+#endif
   return lifetime::desired_exit_code;
 }

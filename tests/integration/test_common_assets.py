@@ -35,28 +35,25 @@ def main():
     repository = args.repository.resolve()
 
     # Use the real artwork, including the Remote Monitor and Remote Input paths
-    # resolved by nvhttp::appasset, rather than merely asserting CMake source text.
+    # resolved by nvhttp::appasset and the macOS menu bar SVG icons, rather than
+    # merely asserting CMake source text.
     source_artwork = repository / "src_assets/common/assets/remote-session"
+    source_icons = repository / "src_assets/common/assets/images"
     static_assets = {
         f"remote-session/{name}": (source_artwork / name).read_bytes()
         for name in ("remote-monitor.png", "remote-input.png", "disconnect-remote-monitor.png")
     }
+    static_assets.update({
+        f"images/{name}": (source_icons / name).read_bytes()
+        for name in ("logo-apollo.svg", "apollo-playing.svg", "apollo-pausing.svg", "apollo-locked.svg")
+    })
     static_assets.update({
         "desktop.png": b"root asset",
         "shared.png": b"root basename",
         "remote-session/nested/shared.png": b"first nested basename",
         "other/shared.png": b"second nested basename",
         "directory with spaces/deeper/icon with spaces.png": b"deeply nested asset",
-        "web-extra/keep.txt": b"not a browser source directory",
     })
-    browser_sources = {
-        "web/index.html": b"unbuilt web source",
-        "web/src/main.js": b"web source code",
-    }
-    built_web = {
-        "web/index.html": b"built web page",
-        "web/assets/app.js": b"built web script",
-    }
 
     # Spaces in the source, build and destination paths exercise CMake quoting.
     with tempfile.TemporaryDirectory(prefix="common assets ") as temporary:
@@ -64,7 +61,7 @@ def main():
         source = fixture / "source tree"
         build = fixture / "build tree"
         install = fixture / "install tree"
-        write_files(source / "src_assets/common/assets", static_assets | browser_sources)
+        write_files(source / "src_assets/common/assets", static_assets)
         (source / "LICENSE").write_text("Fixture license\n", encoding="utf-8")
         (source / "CMakeLists.txt").write_text(f"""cmake_minimum_required(VERSION 3.20)
 project(CommonAssetsFixture VERSION 1.0.0 LANGUAGES NONE)
@@ -81,21 +78,12 @@ include("{repository.as_posix()}/cmake/packaging/common.cmake")
         configure = [args.cmake, "-S", str(source), "-B", str(build)]
         run(configure)
         assert_payload(build / "assets", static_assets)
-        print("PASS: runtime icon paths, nested directories, duplicate basenames and browser-source exclusion")
+        print("PASS: runtime icon paths, nested directories, and duplicate basenames")
 
-        # The web target owns these paths. Reconfiguring common packaging must
-        # neither overwrite its output with source files nor remove it.
-        write_files(build / "assets", built_web)
-        run(configure)
-        expected = static_assets | built_web
-        assert_payload(build / "assets", expected)
-        print("PASS: reconfigure preserves generated browser output")
-
-        # Exercise the real install(DIRECTORY) rules and compare every file and
-        # byte, including generated web output, to the unchanged install layout.
+        # Exercise the real install(DIRECTORY) rules and compare every file and byte.
         run([args.cmake, "--install", str(build), "--prefix", str(install)])
-        assert_payload(install / "share/vibeshine/assets", expected)
-        print("PASS: installed payload retains directory layout and excludes browser sources")
+        assert_payload(install / "share/vibeshine/assets", static_assets)
+        print("PASS: installed payload retains directory layout")
 
 
 if __name__ == "__main__":

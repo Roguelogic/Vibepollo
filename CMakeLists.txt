@@ -18,7 +18,7 @@ set(PROJECT_FQDN "io.github.Nonary.vibepollo")
 set(PROJECT_BRIEF_DESCRIPTION "macOS host for Moonlight/Artemis")  # must be <= 35 characters
 
 set(PROJECT_LONG_DESCRIPTION "Low-latency macOS remote desktop and game streaming host powered by ScreenCaptureKit, \
-VideoToolbox hardware encoding, and CGVirtualDisplay. Connect from Moonlight or Artemis clients with Web UI \
+VideoToolbox hardware encoding, and CGVirtualDisplay. Connect from Moonlight or VoidLink clients with native macOS \
 configuration, client pairing, and LoginWindow pre-login streaming.")
 
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)

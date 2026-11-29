@@ -21,7 +21,6 @@ root = pathlib.Path(sys.argv[1]) if len(sys.argv) > 1 else pathlib.Path(__file__
 compiler = sys.argv[2] if len(sys.argv) > 2 else "c++"
 config = (root / "src/config.cpp").read_text()
 stream = (root / "src/stream.cpp").read_text()
-http = (root / "src/confighttp.cpp").read_text()
 
 
 def between(source, start, end):
@@ -45,7 +44,6 @@ getter = function(config, "  std::chrono::milliseconds get_control_peer_timeout(
 publication = between(config, "    g_control_peer_timeout_ms.store(", "\n") + "\n"
 config_hot_policy = (function(config, "  bool is_restart_required_key(") +
                      function(config, "  bool can_hot_apply_during_session("))
-hot_policy = between(http, "    bool can_hot_apply_during_session(", "\n  }  // namespace")
 hot_entry = between(config, "  void apply_config_now(const display_transition::before_mutation_f &before_display_mutation) {", "    try {")
 hot_install = between(config, "      auto install_effective_configuration = [&] {", "        if (sunshine.session_history_enabled")
 default_stream = between(config, "    const stream_t default_stream =", "    const input_t default_input =")
@@ -97,7 +95,7 @@ struct stream_t { std::chrono::milliseconds ping_timeout; };
 int video, audio, input, frame_limiter, lossless_scaling;
 constexpr int default_video = 0, default_audio = 0, default_input = 0,
   default_frame_limiter = 0, default_lossless_scaling = 0;
-struct sunshine_t { std::string username, password, salt, config_file, cmd; } sunshine;
+struct sunshine_t { std::string config_file, cmd; } sunshine;
 const sunshine_t default_sunshine;
 ''' + reset + r'''
 ''' + helpers + r'''
@@ -122,7 +120,6 @@ const sunshine_t default_sunshine;
   }
 ''' + config_hot_policy + r'''
 }
-''' + hot_policy + r'''
 
 constexpr int ENET_PEER_TIMEOUT_LIMIT = 32;
 constexpr int ENET_TIME_OVERFLOW = 86400000;
@@ -264,9 +261,9 @@ void overlap(int stage, const std::optional<std::string> &next, std::chrono::mil
 
 int main() {
   assert(config::get_control_peer_timeout() == 0ms); // before the first apply
-  assert(can_hot_apply_during_session({"realtime_stats_enabled"}));
-  assert(can_hot_apply_during_session({"realtime_stats_poll_interval_ms"}));
-  assert(!can_hot_apply_during_session({"control_peer_timeout"}));
+  assert(config::can_hot_apply_during_session({"realtime_stats_enabled"}));
+  assert(config::can_hot_apply_during_session({"realtime_stats_poll_interval_ms"}));
+  assert(!config::can_hot_apply_during_session({"control_peer_timeout"}));
   // Unrelated hot applies must never temporarily reset a positive policy.
   for (int stage : {1, 2, 3, 4}) overlap(stage, "60000", 60000ms, 60000ms);
   // Before publication, even a newly parsed policy is still pending.

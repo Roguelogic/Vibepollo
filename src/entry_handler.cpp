@@ -12,8 +12,6 @@
 
 // local includes
 #include "config.h"
-#include "confighttp.h"
-#include "entry_credentials.h"
 #include "entry_handler.h"
 #include "entry_metadata.h"
 #include "globals.h"
@@ -50,23 +48,10 @@ void launch_ui(const std::optional<std::string> &path) {
   if (native_launcher && native_launcher(route)) {
     return;
   }
-  std::string url = confighttp::get_web_ui_url(route);
-  platf::open_url(url);
+  BOOST_LOG(debug) << "Native UI launcher unavailable for route: "sv << (route.empty() ? "/"sv : route);
 }
 
 namespace args {
-  int creds(const char *name, int argc, char *argv[]) {
-    return creds(
-      name,
-      argc,
-      argv,
-      help,
-      [](const char *username, const char *password) {
-        return http::save_user_creds(config::sunshine.credentials_file, username, password);
-      }
-    );
-  }
-
   int help(const char *name) {
     logging::print_help(name);
     return 0;
@@ -297,7 +282,7 @@ namespace service_ctrl {
         return false;
       }
 
-      uint16_t port_nbo = htons(net::map_port(confighttp::PORT_HTTPS));
+      uint16_t port_nbo = htons(net::map_port(nvhttp::PORT_HTTPS));
       for (DWORD i = 0; i < tcp_table->dwNumEntries; i++) {
         auto &entry = tcp_table->table[i];
 

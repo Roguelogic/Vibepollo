@@ -43,9 +43,9 @@
 
 // local includes
 #include "app_display_policy.h"
+#include "apps_store.h"
 #include "audio.h"
 #include "config.h"
-#include "confighttp.h"
 #include "host_stream_control.h"
 #ifdef _WIN32
   #include "platform/windows/hotkey_manager.h"
@@ -3202,7 +3202,7 @@ namespace nvhttp {
     bool system_remote_app_removed(remote_session::control_e control) {
     if (control != remote_session::control_e::input && control != remote_session::control_e::monitor) return false;
     try {
-      std::lock_guard lock {confighttp::apps_file_mutex()};
+      std::lock_guard lock {apps_store::apps_file_mutex()};
       const auto apps_file = nlohmann::json::parse(file_handler::read_file(config::stream.file_apps.c_str()));
       const auto key = control == remote_session::control_e::input ? "input" : "monitor";
       return apps_file.contains("removed-system-apps") && apps_file["removed-system-apps"].is_object() &&

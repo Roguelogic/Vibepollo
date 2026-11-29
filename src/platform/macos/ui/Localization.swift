@@ -91,7 +91,7 @@ struct L10n {
     case .inputAudio:
       return ["입력", "오디오", "사운드", "트랙패드", "팜 리젝션", "손바닥", "스크롤", "관성", "펜슬", "pencil", "키보드", "마우스", "키 반복", "바인딩", "opus", "ac3", "eac3", "돌비", "싱크", "input", "audio", "scroll", "palm"]
     case .networkSystem:
-      return ["네트워크", "검색", "bonjour", "페어링", "비밀번호", "계정", "포트", "upnp", "웹", "콘솔", "암호화", "lan", "wan", "ipv6", "바인딩", "외부 ip", "타임아웃", "패킷", "세션 기록", "이력", "로그", "통계", "고급", "network", "discovery", "password", "port", "encryption", "log", "history"]
+      return ["네트워크", "검색", "bonjour", "페어링", "포트", "upnp", "암호화", "lan", "wan", "ipv6", "바인딩", "외부 ip", "타임아웃", "패킷", "세션 기록", "이력", "로그", "통계", "고급", "network", "discovery", "port", "encryption", "log", "history"]
     case .devices:
       return ["기기", "클라이언트", "페어링", "pin", "아이패드", "권한", "절전", "명령어", "연결 해제", "덮어쓰기", "override", "device", "client", "pair", "sleep", "ipad"]
     case .apps:

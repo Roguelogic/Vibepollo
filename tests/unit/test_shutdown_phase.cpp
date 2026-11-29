@@ -25,7 +25,6 @@ TEST(ShutdownPhase, EveryPublishedPhaseHasAStableDiagnosticName) {
     std::pair {phase_e::deferred_virtual_output_worker_join, "deferred-virtual-output-worker-join"},
     std::pair {phase_e::virtual_display_recovery_monitor_join, "virtual-display-recovery-monitor-join"},
     std::pair {phase_e::http_thread_join, "http-thread-join"},
-    std::pair {phase_e::config_thread_join, "config-thread-join"},
     std::pair {phase_e::rtsp_thread_join, "rtsp-thread-join"},
     std::pair {phase_e::lutris_autosync_stop, "lutris-autosync-stop"},
     std::pair {phase_e::steam_autosync_stop, "steam-autosync-stop"},

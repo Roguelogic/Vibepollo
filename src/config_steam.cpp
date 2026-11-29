@@ -2,7 +2,7 @@
 
 #include "config.h"
 #ifndef SUNSHINE_TESTS
-  #include "confighttp.h"
+  #include "apps_store.h"
   #include "file_handler.h"
   #include "platform/common.h"
   #include "steam_artwork.h"
@@ -155,7 +155,7 @@ namespace config {
         return;
       }
       const auto path = config::stream.file_apps;
-      std::lock_guard apps_lock {confighttp::apps_file_mutex()};
+      std::lock_guard apps_lock {apps_store::apps_file_mutex()};
       const auto text = file_handler::read_file(path.c_str());
       if (text.empty()) {
         return;
@@ -173,7 +173,7 @@ namespace config {
       platf::steam::artwork::prepare(games, platf::appdata());
       const bool remove_missing = !steam.sync_all_installed || steam.autosync_remove_uninstalled;
       if (platf::steam::sync::policy::reconcile(root, games, remove_missing, steam.exclude_games_meta, steam.include_tools, steam.sync_all_installed ? "installed" : "recent")) {
-        confighttp::refresh_client_apps_cache(root);
+        apps_store::refresh_client_apps_cache(root);
       }
     } catch (...) {
     }

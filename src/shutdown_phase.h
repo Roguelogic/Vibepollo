@@ -22,7 +22,6 @@ namespace shutdown_phase {
     deferred_virtual_output_worker_join,
     virtual_display_recovery_monitor_join,
     http_thread_join,
-    config_thread_join,
     rtsp_thread_join,
     lutris_autosync_stop,
     steam_autosync_stop,
@@ -75,8 +74,6 @@ namespace shutdown_phase {
         return "virtual-display-recovery-monitor-join";
       case phase_e::http_thread_join:
         return "http-thread-join";
-      case phase_e::config_thread_join:
-        return "config-thread-join";
       case phase_e::rtsp_thread_join:
         return "rtsp-thread-join";
       case phase_e::lutris_autosync_stop:

@@ -533,15 +533,6 @@ namespace statefile {
       return;
     }
     write_json_atomic_direct(path, tree);
-    if (!path.empty() && path == config::sunshine.credentials_file) {
-      // A custom credential path must have its own recovery copy; never use
-      // the host-state credentials when the administrator selected another file.
-      try {
-        write_json_atomic_direct(path + ".bak", tree);
-      } catch (const std::exception &e) {
-        BOOST_LOG(error) << "statefile: failed to refresh custom credential backup: " << e.what();
-      }
-    }
   }
 
   std::string sunshine_state_backup_path() {
@@ -684,17 +675,6 @@ namespace statefile {
       return config::nvhttp.vibeshine_file_state;
     }
     return config::nvhttp.file_state;
-  }
-
-  bool recover_credentials(const std::string &path) {
-    std::lock_guard<std::mutex> lock(state_mutex());
-    const auto result = policy::recover_credentials(path, read_state_file,
-      [](const std::string &target, const std::string &contents) {
-        return file_handler::write_file(target.c_str(), contents) == 0;
-      }, !is_primary_state_path(path) && path != vibeshine_state_path());
-    // Managed state seeds its backup only after full pairing/auxiliary-state
-    // validation. Custom credential files have no later startup validator.
-    return result == policy::load_result_e::loaded || result == policy::load_result_e::missing;
   }
 
   bool secure_private_directory(const std::string &path) {
@@ -904,7 +884,6 @@ namespace statefile {
     if (!config::nvhttp.vibeshine_file_state.empty()) {
       add_file_if_in_root(config_files, config_roots, config::nvhttp.vibeshine_file_state + ".bak");
     }
-    add_file_if_in_root(config_files, config_roots, config::sunshine.credentials_file);
 
     static constexpr std::string_view known_config_files[] {
       "sunshine_state.json"sv,
