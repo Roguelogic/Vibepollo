@@ -20,7 +20,6 @@ namespace nvhttp::power_action {
     bool rtsp {false};
     bool running {false};
     bool teardown {false};
-    bool webrtc {false};
     bool capture {false};
     bool remote_owner {false};
 

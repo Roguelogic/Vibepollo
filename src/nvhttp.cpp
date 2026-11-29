@@ -109,7 +109,6 @@
 #include "stream.h"
 #include "system_tray.h"
 #include "video.h"
-#include "webrtc_stream.h"
 #include "zwpad.h"
 
 using namespace std::literals;
@@ -226,10 +225,7 @@ namespace nvhttp {
       return rtsp_stream::has_pending_launch_or_startup(expire_pending) ||
              rtsp_stream::session_count_no_cleanup() > 0 ||
              stream::session::running_sessions.load(std::memory_order_acquire) != 0 ||
-             stream::session::teardown_sessions.load(std::memory_order_acquire) != 0 ||
-             webrtc_stream::has_active_or_pending_sessions() ||
-             webrtc_stream::has_capture_active() ||
-             webrtc_stream::has_teardown_in_progress();
+             stream::session::teardown_sessions.load(std::memory_order_acquire) != 0;
     }
   }  // namespace
 
@@ -2970,7 +2966,6 @@ namespace nvhttp {
       // Joins acquire lifecycle themselves; admission is closed without holding
       // lifecycle, so terminal-owned nested cleanup cannot deadlock on it.
       rtsp_stream::terminate_sessions(false);
-      webrtc_stream::shutdown_all_sessions();
       proc::proc.terminate();
       remote_session::notify_monitor_shutdown();
       {
@@ -3997,9 +3992,8 @@ namespace nvhttp {
           .pending = rtsp_stream::has_pending_launch_or_startup(),
           .rtsp = rtsp_stream::session_count_no_cleanup() > 0,
           .running = stream::session::running_sessions.load(std::memory_order_acquire) != 0,
-          .teardown = stream::session::teardown_sessions.load(std::memory_order_acquire) != 0 || webrtc_stream::has_teardown_in_progress(),
-          .webrtc = webrtc_stream::has_active_or_pending_sessions(),
-          .capture = webrtc_stream::has_capture_active(),
+          .teardown = stream::session::teardown_sessions.load(std::memory_order_acquire) != 0,
+          .capture = false,
           .remote_owner = has_remote_role_owner(),
         };
       },
@@ -8020,7 +8014,6 @@ launch_session->exact_target_hold.reset();
     discovery_route_pool.join();
     metrics_route_pool.stop();
     metrics_route_pool.join();
-    webrtc_stream::shutdown_all_sessions();
     rtsp_stream::terminate_sessions(false);
     remote_session::notify_monitor_shutdown();
     forget_all_remote_clients();

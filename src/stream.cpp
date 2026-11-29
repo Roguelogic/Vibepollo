@@ -81,7 +81,6 @@ extern "C" {
 #include "video_adaptive_pacing.h"
 #include "video_fec_status.h"
 #include "video_pacing_policy.h"
-#include "webrtc_stream.h"
 #ifdef _WIN32
   #include "platform/windows/frame_limiter.h"
   #include "platform/windows/display.h"
@@ -3850,19 +3849,13 @@ namespace stream {
 
     bool has_capture_runtime_owner(const shared_runtime_finalize_context_t &context) {
       const auto rtsp_teardown_count = teardown_sessions.load(std::memory_order_acquire);
-      const auto webrtc_teardown_count = webrtc_stream::teardown_session_count();
       const bool other_rtsp_teardown =
         rtsp_teardown_count > (context.ignore_current_rtsp_teardown ? 1U : 0U);
-      const bool other_webrtc_teardown =
-        webrtc_teardown_count > (context.ignore_current_webrtc_teardown ? 1U : 0U);
 
       return rtsp_stream::has_pending_launch_or_startup() ||
              rtsp_stream::session_count_no_cleanup() > 0 ||
              running_sessions.load(std::memory_order_acquire) != 0 ||
-             other_rtsp_teardown ||
-             webrtc_stream::has_active_or_pending_sessions() ||
-             webrtc_stream::has_capture_active() ||
-             other_webrtc_teardown;
+             other_rtsp_teardown;
     }
 
     bool has_shared_runtime_owner(const shared_runtime_finalize_context_t &context) {
@@ -4374,12 +4367,8 @@ namespace stream {
       }
 #endif
       if (last_rtsp_session) {
-        webrtc_stream::set_rtsp_sessions_active(false);
         const bool rtsp_pending = rtsp_stream::has_pending_launch_or_startup();
-        const bool webrtc_active =
-          webrtc_stream::has_active_or_pending_sessions() ||
-          webrtc_stream::has_teardown_in_progress();
-        if (!rtsp_pending && !webrtc_active) {
+        if (!rtsp_pending) {
           proc::proc.pause(true);
         }
         const bool is_paused = proc::proc.current_app_id() > 0;
@@ -4558,12 +4547,6 @@ namespace stream {
         ++frame_limiter_sessions == 1;
       host_stats::rtsp_session_started();
       if (first_rtsp_session || first_frame_limiter_session) {
-        if (first_rtsp_session) {
-          if (!webrtc_stream::has_active_or_pending_sessions()) {
-            webrtc_stream::set_rtsp_capture_config(session.config.monitor, session.config.audio);
-          }
-          webrtc_stream::set_rtsp_sessions_active(true);
-        }
 #if defined(_WIN32) || defined(__linux__)
         if (first_frame_limiter_session) {
           // Apply the stream-owned limiter independently of application launch.

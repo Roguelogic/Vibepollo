@@ -5,7 +5,6 @@
 #include "src/audio_role_control.h"
 #include "src/config_display_transition.h"
 #include "src/jthread.h"
-#include "src/webrtc_capture_owner.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -612,7 +611,7 @@ namespace {
       require(f.os.destroyed == 0 && f.os.read()[0] == L"stream", "snapshot released before capture join completed");
       f.os.events.push_back(std::string(transport) + ":joined");
     };
-    if (std::string(transport) == "rtsp") {
+    {
       std::thread video([] {
       });
       std::vector<audio::join_stage_e> stages;
@@ -630,13 +629,6 @@ namespace {
       require(stages == std::vector<audio::join_stage_e> {audio::join_stage_e::video, audio::join_stage_e::audio, audio::join_stage_e::control}, "RTSP production join order changed");
       require(std::find(f.os.events.begin(), f.os.events.end(), "watchdog-ended") != f.os.events.end(), "join watchdog outlived final release");
       require(watchdog_ended_before_release, "snapshot release was covered by the join watchdog");
-    } else {
-      webrtc_stream::WebRtcCaptureTeardown owner;
-      owner.audio_context_guard = std::move(hold);
-      owner.video_thread = std::thread([] {
-      });
-      owner.audio_thread = std::move(worker);
-      owner.join_capture(after_join);
     }
     require(f.os.read() == original && f.os.destroyed == 1, "join boundary did not release terminal snapshot");
     const auto joined = std::find(f.os.events.begin(), f.os.events.end(), std::string(transport) + ":joined");
@@ -670,57 +662,6 @@ namespace {
       capture.assign();
     }
     require(f.os.read() == original && f.os.destroyed == 1, "non-retaining platform kept audio after capture");
-  }
-
-  void start_hold_failure() {
-    for (bool video_started : {true, false}) {
-      fixture_t f;
-      auto pending = f.manager.before_display_change(true);
-      webrtc_stream::CaptureThreadOwner owner;
-      bool failed = false;
-      try {
-        webrtc_stream::start_capture_with_audio_hold(owner, pending, [&] {
-          if (video_started) {
-            owner.video_thread = std::thread([] {
-            });
-          }
-          throw std::system_error(std::make_error_code(std::errc::resource_unavailable_try_again));
-        });
-      } catch (const std::system_error &) {
-        failed = true;
-      }
-      if (owner.video_thread.joinable()) {
-        owner.video_thread.join();
-      }
-      std::cout << "failed audio start after video=" << (video_started ? "yes" : "no") << " observed destruction: " << f.os.destroyed << '\n';
-      require(failed && !pending && !owner.audio_context_guard && !owner.audio_thread.joinable() && f.os.destroyed == 1 && f.os.writes == 0, "thread construction failure stranded the pre-display hold");
-    }
-  }
-
-  void start_hold_success() {
-    fixture_t f;
-    auto pending = f.manager.before_display_change(true);
-    webrtc_stream::WebRtcCaptureTeardown owner;
-    std::promise<void> captured, release;
-    auto go = release.get_future();
-    webrtc_stream::start_capture_with_audio_hold(owner, pending, [&] {
-      owner.video_thread = std::thread([] {
-      });
-      owner.audio_thread = std::thread([&] {
-        capture_t capture(f);
-        capture.assign();
-        captured.set_value();
-        go.wait();
-      });
-    });
-    captured.get_future().wait();
-    require(!pending && owner.audio_context_guard && f.os.destroyed == 0, "successful thread creation lost its hold transfer");
-    f.terminal();
-    release.set_value();
-    owner.join_capture([&] {
-      require(f.os.destroyed == 0, "successful start lost hold before join");
-    });
-    require(f.os.destroyed == 1 && f.os.read() == original, "successful start/join did not restore terminal audio");
   }
 
   void config_effective_before_revert() {
@@ -1287,57 +1228,11 @@ namespace {
 
   fixture_t *unwind_fixture {};
 
-  // A separate process runs this path. Self-join injects a real OS join error;
-  // the catch requires unwinding the actual production teardown owner before
-  // std::thread's still-joinable destructor calls the terminate handler.
-  [[noreturn]] void owner_unwind(bool audio_join) {
-    fixture_t f;
-    unwind_fixture = &f;
-    auto pending = f.manager.before_display_change(true);
-    {
-      capture_t capture(f);
-      capture.assign();
-      f.terminal();
-    }
-    std::set_terminate([] {
-      const auto destroyed = unwind_fixture->os.destroyed;
-      const bool held = destroyed == 0 && unwind_fixture->os.read()[0] == L"stream";
-      std::fprintf(stderr, "owner unwind observed destruction: %d; hold=%s\n", destroyed, held ? "held" : "released");
-      std::_Exit(held ? 0 : 1);
-    });
-    std::latch published(1);
-    std::promise<void> never_completed;
-    auto wait_for_termination = never_completed.get_future();
-    std::thread self([&] {
-      published.wait();
-      try {
-        webrtc_stream::WebRtcCaptureTeardown owner;
-        owner.audio_context_guard = std::move(pending);
-        if (audio_join) {
-          owner.audio_thread = std::move(self);
-        } else {
-          owner.video_thread = std::move(self);
-        }
-        owner.join_capture();
-      } catch (...) {
-        std::fprintf(stderr, "join error escaped without a joinable thread destructor\n");
-        std::_Exit(3);
-      }
-      std::_Exit(4);
-    });
-    published.count_down();
-    wait_for_termination.wait();
-    std::_Exit(5);
-  }
 }  // namespace
 
 int main(int argc, char **argv) {
-  if (argc > 1 && std::string_view(argv[1]) == "--owner-unwind-video") {
-    owner_unwind(false);
-  }
-  if (argc > 1 && std::string_view(argv[1]) == "--owner-unwind-audio") {
-    owner_unwind(true);
-  }
+  (void) argc;
+  (void) argv;
   const std::vector<std::pair<std::string, std::function<void()>>> tests {
     {"roles.pre_display_first_sink", pre_display_first_sink},
     {"roles.first_sink_preservation", first_sink_preservation},
@@ -1370,12 +1265,7 @@ int main(int argc, char **argv) {
     {"context.rtsp_join", [] {
        join_hold("rtsp");
      }},
-    {"context.webrtc_join", [] {
-       join_hold("webrtc");
-     }},
     {"context.failed_join", failed_join},
-    {"context.start_hold_failure", start_hold_failure},
-    {"context.start_hold_success", start_hold_success},
     {"context.non_retaining_platform", non_retaining_platform},
     {"transition.config_prehold", config_effective_before_revert},
     {"transition.revert_predicate", config_revert_predicate},

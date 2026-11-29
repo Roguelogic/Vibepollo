@@ -119,7 +119,6 @@
 #include "utility.h"
 #include "uuid.h"
 #include "video.h"
-#include "webrtc_stream.h"
 
 #ifdef _WIN32
   // from_utf8() string conversion function
