@@ -304,6 +304,9 @@ int main(int argc, char *argv[]) {
   if (argc > 1 && argv[1] == platf::install_update_arg) {
     return platf::run_macos_update_helper(argc, argv);
   }
+  if (argc > 1 && argv[1] == platf::finish_update_arg) {
+    return platf::run_macos_finish_update_helper(argc, argv);
+  }
 #endif
 #ifdef __linux__
   #ifdef SUNSHINE_BUILD_STEAMOS

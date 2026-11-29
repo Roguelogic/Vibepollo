@@ -540,6 +540,12 @@ if(Python3_Interpreter_FOUND AND SUNSHINE_TEST_ENABLE_COMPONENT)
             --compiler "${CMAKE_CXX_COMPILER}")
     set_tests_properties(regression_macos_restart_on_exit PROPERTIES LABELS "component" TIMEOUT 60)
 
+    add_test(NAME regression_macos_out_of_process_updater
+        COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_CURRENT_LIST_DIR}/unit/platform/macos/test_macos_out_of_process_updater.py"
+            --compiler "${CMAKE_CXX_COMPILER}")
+    set_tests_properties(regression_macos_out_of_process_updater PROPERTIES LABELS "component" TIMEOUT 60)
+
     add_test(NAME regression_macos_link_dependencies
         COMMAND "${Python3_EXECUTABLE}"
             "${CMAKE_CURRENT_LIST_DIR}/unit/platform/macos/test_link_dependencies.py"

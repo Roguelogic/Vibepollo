@@ -70,6 +70,7 @@
 #include "src/logging.h"
 #include "src/platform/common.h"
 #include "src/platform/macos/palm_rejection.h"
+#include "src/platform/macos/update_handoff_policy.h"
 
 using namespace std::literals;
 namespace fs = std::filesystem;
@@ -1215,7 +1216,12 @@ namespace platf {
       return true;
     }
 
-    bool atomic_replace_app_bundle(const fs::path &source_app, const fs::path &target_app, std::string &out_detail) {
+    bool atomic_replace_app_bundle(
+      const fs::path &source_app,
+      const fs::path &target_app,
+      std::string &out_detail,
+      const update_progress_cb_t &progress_cb = {}
+    ) {
       std::error_code ec;
       const fs::path parent = target_app.parent_path();
       if (parent.empty() || !fs::is_directory(parent, ec)) {
@@ -1226,13 +1232,16 @@ namespace platf {
       struct stat orig_st {};
       const bool had_orig_stat = (::stat(target_app.c_str(), &orig_st) == 0);
 
-      const fs::path staging = parent / (".Vibepollo.app.staging-" + std::to_string(::getpid()));
+      const fs::path staging = parent / (".Vibepollo-staging-" + std::to_string(::getpid()) + ".app");
       fs::remove_all(staging, ec);
       auto cleanup_staging = util::fail_guard([&]() {
         std::error_code rm_ec;
         fs::remove_all(staging, rm_ec);
       });
 
+      if (progress_cb) {
+        progress_cb(820, "copying"sv);
+      }
       if (run({"/usr/bin/ditto", source_app.string(), staging.string()}) != 0) {
         out_detail = "Failed to stage updated application bundle via ditto.";
         return false;
@@ -1245,38 +1254,228 @@ namespace platf {
         (void) run({"/usr/sbin/chown", "-R", owner_spec, staging.string()});
       }
 
+      if (progress_cb) {
+        progress_cb(880, "verifying_signature"sv);
+      }
       if (run({"/usr/bin/codesign", "--verify", "--deep", "--strict", staging.string()}) != 0) {
         out_detail = "Staged application bundle failed strict code signature verification.";
         return false;
       }
 
-      if (fs::exists(target_app, ec) && ::renamex_np(staging.c_str(), target_app.c_str(), RENAME_SWAP) == 0) {
-        // `staging` now points to the previous bundle; cleanup_staging removes it cleanly.
-        return true;
+      if (progress_cb) {
+        progress_cb(920, "replacing"sv);
+      }
+      if (!macos_update_handoff::swap_staged_app_bundle_in_place(staging, target_app, out_detail)) {
+        return false;
+      }
+      cleanup_staging.disable();
+      return true;
+    }
+
+    void emit_updater_armed_and_close_pipe() {
+      std::fwrite(
+        macos_update_handoff::updater_armed_token.data(),
+        1,
+        macos_update_handoff::updater_armed_token.size(),
+        stdout
+      );
+      std::fputc('\n', stdout);
+      std::fflush(stdout);
+      const int devnull = ::open("/dev/null", O_WRONLY | O_CLOEXEC);
+      if (devnull >= 0) {
+        (void) ::dup2(devnull, STDOUT_FILENO);
+        ::close(devnull);
+      } else {
+        ::close(STDOUT_FILENO);
+      }
+    }
+
+    void wait_for_instance_lock_release(const std::chrono::milliseconds timeout) {
+      const fs::path lock_path = appdata() / "vibepollo.lock";
+      const auto deadline = std::chrono::steady_clock::now() + timeout;
+      while (std::chrono::steady_clock::now() < deadline) {
+        const int fd = ::open(lock_path.c_str(), O_RDONLY | O_CLOEXEC);
+        if (fd < 0) {
+          return;
+        }
+        const bool unlocked = (::flock(fd, LOCK_EX | LOCK_NB) == 0);
+        ::close(fd);
+        if (unlocked) {
+          return;
+        }
+        std::this_thread::sleep_for(50ms);
+      }
+    }
+
+    bool spawn_detached_executable(const fs::path &exe_path) {
+      posix_spawnattr_t attr;
+      if (posix_spawnattr_init(&attr) != 0) {
+        return false;
+      }
+      posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSID | POSIX_SPAWN_CLOEXEC_DEFAULT);
+
+      posix_spawn_file_actions_t actions;
+      if (posix_spawn_file_actions_init(&actions) != 0) {
+        posix_spawnattr_destroy(&attr);
+        return false;
+      }
+      posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
+      posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, "/dev/null", O_WRONLY, 0);
+      posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
+
+      std::string exe_str = exe_path.string();
+      char *argv[] = {exe_str.data(), nullptr};
+      pid_t child_pid = -1;
+      const int rc = posix_spawn(&child_pid, exe_str.c_str(), &actions, &attr, argv, *_NSGetEnviron());
+      posix_spawn_file_actions_destroy(&actions);
+      posix_spawnattr_destroy(&attr);
+      return rc == 0 && child_pid > 0;
+    }
+
+    void launch_updated_app_bundle(
+      const fs::path &target_app,
+      const bool reopen_ui,
+      const std::optional<uid_t> as_uid = std::nullopt
+    ) {
+      (void) run({
+        "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister",
+        "-f",
+        target_app.string()
+      });
+
+      const auto open_argv = macos_update_handoff::build_relaunch_open_argv(target_app.string(), reopen_ui, as_uid);
+      if (run(open_argv) == 0) {
+        return;
       }
 
-      const fs::path backup = parent / (".Vibepollo.app.backup-" + std::to_string(::getpid()));
-      fs::remove_all(backup, ec);
-      if (fs::exists(target_app, ec)) {
-        fs::rename(target_app, backup, ec);
-        if (ec) {
-          out_detail = "Unable to move previous application bundle aside: " + ec.message();
+      if (!as_uid.has_value()) {
+        (void) spawn_detached_executable(target_app / "Contents" / "MacOS" / PROJECT_NAME);
+      }
+    }
+
+    bool clone_bundle_for_runner(
+      const fs::path &src_app,
+      fs::path &out_runner_dir,
+      fs::path &out_runner_app,
+      std::string &out_detail
+    ) {
+      char runner_template[] = "/private/tmp/vibepollo-upd-runner-XXXXXX";
+      char *runner_raw = ::mkdtemp(runner_template);
+      if (!runner_raw) {
+        out_detail = "Unable to allocate temporary updater runner directory.";
+        return false;
+      }
+      out_runner_dir = fs::path {runner_raw};
+      out_runner_app = out_runner_dir / (std::string(PROJECT_NAME) + ".app");
+
+      // Prefer instant zero-copy APFS clone; fall back to ditto if /Applications is on another volume.
+      if (run({"/bin/cp", "-cR", src_app.string(), out_runner_app.string()}) != 0) {
+        std::error_code rm_ec;
+        fs::remove_all(out_runner_app, rm_ec);
+        if (run({"/usr/bin/ditto", src_app.string(), out_runner_app.string()}) != 0) {
+          fs::remove_all(out_runner_dir, rm_ec);
+          out_runner_dir.clear();
+          out_runner_app.clear();
+          out_detail = "Failed to stage out-of-process updater runner.";
           return false;
         }
       }
+      return true;
+    }
 
-      fs::rename(staging, target_app, ec);
-      if (ec) {
-        std::error_code restore_ec;
-        if (fs::exists(backup, restore_ec)) {
-          fs::rename(backup, target_app, restore_ec);
-        }
-        out_detail = "Unable to move staged application bundle into place: " + ec.message();
+    bool spawn_detached_updater_and_wait_armed(
+      const std::vector<std::string> &args,
+      std::string &out_detail
+    ) {
+      if (args.empty()) {
+        out_detail = "Empty updater command.";
         return false;
       }
 
-      cleanup_staging.disable();
-      fs::remove_all(backup, ec);
+      int ready_pipe[2] = {-1, -1};
+      if (::pipe(ready_pipe) != 0) {
+        out_detail = "Unable to allocate updater readiness pipe.";
+        return false;
+      }
+      (void) ::fcntl(ready_pipe[0], F_SETFD, FD_CLOEXEC);
+
+      posix_spawnattr_t attr;
+      if (posix_spawnattr_init(&attr) != 0) {
+        ::close(ready_pipe[0]);
+        ::close(ready_pipe[1]);
+        out_detail = "Unable to initialize updater spawn attributes.";
+        return false;
+      }
+      posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSID | POSIX_SPAWN_CLOEXEC_DEFAULT);
+
+      posix_spawn_file_actions_t actions;
+      if (posix_spawn_file_actions_init(&actions) != 0) {
+        posix_spawnattr_destroy(&attr);
+        ::close(ready_pipe[0]);
+        ::close(ready_pipe[1]);
+        out_detail = "Unable to initialize updater file actions.";
+        return false;
+      }
+      posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
+      posix_spawn_file_actions_adddup2(&actions, ready_pipe[1], STDOUT_FILENO);
+      posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
+
+      std::vector<char *> argv;
+      argv.reserve(args.size() + 1);
+      for (const auto &arg : args) {
+        argv.push_back(const_cast<char *>(arg.c_str()));
+      }
+      argv.push_back(nullptr);
+
+      pid_t child_pid = -1;
+      const int spawn_rc = posix_spawn(&child_pid, argv[0], &actions, &attr, argv.data(), *_NSGetEnviron());
+      posix_spawn_file_actions_destroy(&actions);
+      posix_spawnattr_destroy(&attr);
+      ::close(ready_pipe[1]);
+
+      if (spawn_rc != 0 || child_pid <= 0) {
+        ::close(ready_pipe[0]);
+        out_detail = "Failed to spawn out-of-process updater helper.";
+        return false;
+      }
+
+      std::string output;
+      bool armed = false;
+      const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds {5};
+      while (std::chrono::steady_clock::now() < deadline) {
+        const auto rem_ms = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now()).count();
+        struct pollfd pfd {};
+        pfd.fd = ready_pipe[0];
+        pfd.events = POLLIN | POLLHUP;
+        const int prc = ::poll(&pfd, 1, static_cast<int>(std::max<long long>(1, rem_ms)));
+        if (prc < 0) {
+          if (errno == EINTR) {
+            continue;
+          }
+          break;
+        }
+        if (prc == 0) {
+          break;
+        }
+        char buf[256];
+        const ssize_t n = ::read(ready_pipe[0], buf, sizeof(buf));
+        if (n <= 0) {
+          break;
+        }
+        output.append(buf, static_cast<std::size_t>(n));
+        if (output.find(macos_update_handoff::updater_armed_token) != std::string::npos) {
+          armed = true;
+          break;
+        }
+      }
+      ::close(ready_pipe[0]);
+
+      if (!armed) {
+        int status = 0;
+        (void) ::waitpid(child_pid, &status, WNOHANG);
+        out_detail = "Out-of-process updater helper did not arm in time.";
+        return false;
+      }
       return true;
     }
   }  // namespace
@@ -1351,8 +1550,8 @@ namespace platf {
     const fs::path src_app {argv[2]};
     const fs::path dst_app {argv[3]};
     std::error_code ec;
-    if (!src_app.is_absolute() || !dst_app.is_absolute() ||
-        src_app.extension() != ".app" || dst_app.extension() != ".app" ||
+    if (!macos_update_handoff::is_valid_app_bundle_path(src_app) ||
+        !macos_update_handoff::is_valid_app_bundle_path(dst_app) ||
         !fs::is_directory(src_app, ec) || !fs::is_directory(dst_app, ec)) {
       std::fprintf(stderr, "Vibepollo: invalid update helper bundle paths.\n");
       return 2;
@@ -1368,19 +1567,118 @@ namespace platf {
       return 1;
     }
 
-    if (!atomic_replace_app_bundle(src_app, dst_app, detail)) {
-      std::fprintf(stderr, "Vibepollo: update replacement failed: %s\n", detail.c_str());
+    // Legacy 4-argument immediate replacement mode (kept for backward compatibility).
+    if (argc < 9) {
+      if (!atomic_replace_app_bundle(src_app, dst_app, detail)) {
+        std::fprintf(stderr, "Vibepollo: update replacement failed: %s\n", detail.c_str());
+        return 1;
+      }
+
+      std::fputs("VIBEPOLLO_UPDATE_OK\n", stdout);
+      std::fflush(stdout);
+      return 0;
+    }
+
+    // Sparkle-style deferred out-of-process privileged mode:
+    //   --macos-install-update <staging_app> <target_app> <parent_pid> <stage_dir> <runner_dir> <launch_uid> <reopen_flag>
+    ::signal(SIGPIPE, SIG_IGN);
+    ::signal(SIGHUP, SIG_IGN);
+
+    const pid_t parent_pid = static_cast<pid_t>(std::strtol(argv[4], nullptr, 10));
+    const fs::path stage_dir {argv[5]};
+    const fs::path runner_dir {argv[6]};
+    const uid_t launch_uid = static_cast<uid_t>(std::strtoul(argv[7], nullptr, 10));
+    const bool reopen_ui = (std::string_view {argv[8]} == "1");
+
+    if (!macos_update_handoff::is_valid_finish_update_request(parent_pid, src_app, dst_app, runner_dir) ||
+        !macos_update_handoff::is_safe_temp_cleanup_dir(stage_dir, macos_update_handoff::stage_dir_prefix)) {
+      std::fprintf(stderr, "Vibepollo: invalid deferred privileged update parameters.\n");
+      return 2;
+    }
+
+    const int kq = macos_update_handoff::attach_pid_exit_kqueue(parent_pid);
+    emit_updater_armed_and_close_pipe();
+
+    auto cleanup_temps = util::fail_guard([&]() {
+      std::error_code rm_ec;
+      fs::remove_all(stage_dir, rm_ec);
+      fs::remove_all(runner_dir, rm_ec);
+    });
+
+    if (!macos_update_handoff::wait_pid_exit_kqueue(kq, parent_pid, std::chrono::seconds {20})) {
       return 1;
     }
 
-    std::fputs("VIBEPOLLO_UPDATE_OK\n", stdout);
-    std::fflush(stdout);
+    // Allow any exiting standby LaunchAgent to finish closing vibepollo.lock.
+    std::this_thread::sleep_for(150ms);
+
+    (void) atomic_replace_app_bundle(src_app, dst_app, detail);
+    launch_updated_app_bundle(dst_app, reopen_ui, launch_uid);
     return 0;
   }
 
-  bool install_macos_update_dmg(const std::string &dmg_path, std::string &out_error_code, std::string &out_error_detail) {
+  int run_macos_finish_update_helper(int argc, char *argv[]) {
+    // --macos-finish-update <parent_pid> <staging_app> <target_app> <runner_dir> <reopen_flag>
+    if (argc < 7 || std::string_view {argv[1]} != finish_update_arg) {
+      return 2;
+    }
+
+    ::signal(SIGPIPE, SIG_IGN);
+    ::signal(SIGHUP, SIG_IGN);
+
+    const pid_t parent_pid = static_cast<pid_t>(std::strtol(argv[2], nullptr, 10));
+    const fs::path staging_app {argv[3]};
+    const fs::path target_app {argv[4]};
+    const fs::path runner_dir {argv[5]};
+    const bool reopen_ui = (std::string_view {argv[6]} == "1");
+
+    std::error_code ec;
+    if (!macos_update_handoff::is_valid_finish_update_request(parent_pid, staging_app, target_app, runner_dir) ||
+        !fs::is_directory(staging_app, ec) || !fs::is_directory(target_app, ec)) {
+      return 2;
+    }
+
+    const int kq = macos_update_handoff::attach_pid_exit_kqueue(parent_pid);
+    emit_updater_armed_and_close_pipe();
+
+    auto cleanup_runner = util::fail_guard([&]() {
+      std::error_code rm_ec;
+      fs::remove_all(runner_dir, rm_ec);
+    });
+
+    if (!macos_update_handoff::wait_pid_exit_kqueue(kq, parent_pid, std::chrono::seconds {20})) {
+      std::error_code rm_ec;
+      fs::remove_all(staging_app, rm_ec);
+      return 1;
+    }
+
+    wait_for_instance_lock_release(std::chrono::seconds {2});
+
+    std::string detail;
+    if (!macos_update_handoff::swap_staged_app_bundle_in_place(staging_app, target_app, detail)) {
+      std::error_code rm_ec;
+      fs::remove_all(staging_app, rm_ec);
+    }
+
+    launch_updated_app_bundle(target_app, reopen_ui);
+    return 0;
+  }
+
+  bool install_macos_update_dmg(
+    const std::string &dmg_path,
+    std::string &out_error_code,
+    std::string &out_error_detail,
+    const update_progress_cb_t &progress_cb,
+    const bool reopen_settings_ui
+  ) {
     out_error_code.clear();
     out_error_detail.clear();
+
+    auto report_progress = [&](int permille, std::string_view stage) {
+      if (progress_cb) {
+        progress_cb(permille, stage);
+      }
+    };
 
     if (is_loginwindow_session()) {
       out_error_code = "install_failed";
@@ -1407,7 +1705,7 @@ namespace platf {
     std::string running_team_id;
     (void) extract_bundle_signing_identity(target_app, running_bundle_id, running_team_id);
 
-    char mnt_template[] = "/tmp/vibepollo-upd-mnt-XXXXXX";
+    char mnt_template[] = "/private/tmp/vibepollo-upd-mnt-XXXXXX";
     char *mnt_raw = ::mkdtemp(mnt_template);
     if (!mnt_raw) {
       out_error_code = "install_failed";
@@ -1416,14 +1714,17 @@ namespace platf {
     }
     const fs::path mnt_dir {mnt_raw};
     bool mounted = false;
-    auto unmount_guard = util::fail_guard([&]() {
+    auto detach_dmg = [&]() {
       if (mounted) {
         (void) run({"/usr/bin/hdiutil", "detach", mnt_dir.string(), "-force", "-quiet"});
+        mounted = false;
       }
       std::error_code rm_ec;
       fs::remove(mnt_dir, rm_ec);
-    });
+    };
+    auto unmount_guard = util::fail_guard(detach_dmg);
 
+    report_progress(680, "mounting"sv);
     const int attach_rc = run_with_stdin(
       {"/usr/bin/hdiutil", "attach", "-nobrowse", "-readonly", "-noautoopen", "-mountpoint", mnt_dir.string(), dmg_path},
       "y\n",
@@ -1446,6 +1747,7 @@ namespace platf {
       }
     }
 
+    report_progress(750, "verifying_signature"sv);
     if (!verify_candidate_bundle(mounted_app, running_team_id, out_error_detail)) {
       out_error_code = "signature_invalid";
       return false;
@@ -1454,22 +1756,86 @@ namespace platf {
     const bool writable_direct =
       (::access(target_app.parent_path().c_str(), W_OK) == 0 && ::access(target_app.c_str(), W_OK) == 0);
 
+    // Stage the verified bundle on disk WITHOUT modifying the running target_app bundle.
+    fs::path stage_dir;
+    fs::path staging_app;
     if (writable_direct) {
-      if (!atomic_replace_app_bundle(mounted_app, target_app, out_error_detail)) {
+      staging_app = target_app.parent_path() / (".Vibepollo-staging-" + std::to_string(::getpid()) + ".app");
+      fs::remove_all(staging_app, ec);
+    } else {
+      char stage_template[] = "/private/tmp/vibepollo-upd-stage-XXXXXX";
+      char *stage_raw = ::mkdtemp(stage_template);
+      if (!stage_raw) {
+        out_error_code = "install_failed";
+        out_error_detail = "Unable to allocate temporary staging directory.";
+        return false;
+      }
+      stage_dir = fs::path {stage_raw};
+      staging_app = stage_dir / (std::string(PROJECT_NAME) + ".app");
+    }
+
+    auto cleanup_staging = util::fail_guard([&]() {
+      std::error_code rm_ec;
+      if (!stage_dir.empty()) {
+        fs::remove_all(stage_dir, rm_ec);
+      } else if (!staging_app.empty()) {
+        fs::remove_all(staging_app, rm_ec);
+      }
+    });
+
+    report_progress(820, "copying"sv);
+    if (run({"/usr/bin/ditto", mounted_app.string(), staging_app.string()}) != 0) {
+      out_error_code = "install_failed";
+      out_error_detail = "Failed to stage updated application bundle via ditto.";
+      return false;
+    }
+
+    (void) run({"/usr/bin/xattr", "-rd", "com.apple.quarantine", staging_app.string()});
+
+    // Unmount DMG promptly now that the bundle is staged locally.
+    detach_dmg();
+    unmount_guard.disable();
+
+    report_progress(880, "verifying_signature"sv);
+    if (!verify_candidate_bundle(staging_app, running_team_id, out_error_detail)) {
+      out_error_code = "signature_invalid";
+      return false;
+    }
+
+    // Clone the verified new bundle into an isolated runner directory so the out-of-process
+    // updater executes from an untouched signed Mach-O while staging_app swaps with target_app.
+    fs::path runner_dir;
+    fs::path runner_app;
+    if (!clone_bundle_for_runner(staging_app, runner_dir, runner_app, out_error_detail)) {
+      out_error_code = "install_failed";
+      return false;
+    }
+    auto cleanup_runner = util::fail_guard([&]() {
+      std::error_code rm_ec;
+      if (!runner_dir.empty()) {
+        fs::remove_all(runner_dir, rm_ec);
+      }
+    });
+
+    const fs::path runner_exe = runner_app / "Contents" / "MacOS" / PROJECT_NAME;
+    const pid_t self_pid = ::getpid();
+
+    report_progress(920, "replacing"sv);
+    if (writable_direct) {
+      const std::vector<std::string> helper_args {
+        runner_exe.string(),
+        std::string {finish_update_arg},
+        std::to_string(self_pid),
+        staging_app.string(),
+        target_app.string(),
+        runner_dir.string(),
+        reopen_settings_ui ? "1" : "0"
+      };
+      if (!spawn_detached_updater_and_wait_armed(helper_args, out_error_detail)) {
         out_error_code = "install_failed";
         return false;
       }
     } else {
-      char executable[2048];
-      uint32_t exec_size = sizeof(executable);
-      if (_NSGetExecutablePath(executable, &exec_size) != 0) {
-        out_error_code = "install_failed";
-        out_error_detail = "Unable to locate helper executable.";
-        return false;
-      }
-      const fs::path canon_exec = fs::weakly_canonical(fs::path {executable}, ec);
-      const std::string exe = (!ec && !canon_exec.empty()) ? canon_exec.string() : std::string {executable};
-
       using AuthRef = struct AuthorizationOpaqueRef *;
       struct AuthItem {
         const char *name;
@@ -1518,23 +1884,34 @@ namespace platf {
       }
 
       std::string arg_install {install_update_arg};
-      std::string src_str = mounted_app.string();
+      std::string src_str = staging_app.string();
       std::string dst_str = target_app.string();
+      std::string pid_str = std::to_string(self_pid);
+      std::string stage_dir_str = stage_dir.string();
+      std::string runner_dir_str = runner_dir.string();
+      std::string uid_str = std::to_string(::getuid());
+      std::string reopen_str = reopen_settings_ui ? "1" : "0";
       std::vector<char *> helper_args {
         const_cast<char *>(arg_install.c_str()),
         const_cast<char *>(src_str.c_str()),
         const_cast<char *>(dst_str.c_str()),
+        const_cast<char *>(pid_str.c_str()),
+        const_cast<char *>(stage_dir_str.c_str()),
+        const_cast<char *>(runner_dir_str.c_str()),
+        const_cast<char *>(uid_str.c_str()),
+        const_cast<char *>(reopen_str.c_str()),
         nullptr
       };
 
       FILE *pipe_fp = nullptr;
-      const OSStatus exec_status = auth_exec(auth, exe.c_str(), 0, helper_args.data(), &pipe_fp);
-      bool helper_ok = false;
+      const OSStatus exec_status = auth_exec(auth, runner_exe.c_str(), 0, helper_args.data(), &pipe_fp);
+      bool helper_armed = false;
       if (pipe_fp) {
         char buf[256];
         while (std::fgets(buf, sizeof(buf), pipe_fp) != nullptr) {
-          if (std::string_view {buf}.find("VIBEPOLLO_UPDATE_OK") != std::string_view::npos) {
-            helper_ok = true;
+          if (std::string_view {buf}.find(macos_update_handoff::updater_armed_token) != std::string_view::npos) {
+            helper_armed = true;
+            break;
           }
         }
         std::fclose(pipe_fp);
@@ -1546,24 +1923,19 @@ namespace platf {
         out_error_code = "auth_cancelled";
         return false;
       }
-      if (exec_status != errSecSuccess || !helper_ok) {
+      if (exec_status != errSecSuccess || !helper_armed) {
         out_error_code = "install_failed";
-        out_error_detail = "Privileged bundle update failed.";
+        out_error_detail = "Privileged out-of-process updater failed to arm.";
         return false;
       }
     }
 
-    (void) run({
-      "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister",
-      "-f",
-      target_app.string()
-    });
+    // Ownership of staging_app/stage_dir and runner_dir has cleanly transferred to the
+    // armed out-of-process updater helper.
+    cleanup_staging.disable();
+    cleanup_runner.disable();
 
-    {
-      std::lock_guard lock {g_restart_override_mutex};
-      g_restart_executable_override = (target_app / "Contents" / "MacOS" / PROJECT_NAME).string();
-    }
-
+    report_progress(950, "finalizing"sv);
     return true;
   }
 
@@ -2454,6 +2826,13 @@ namespace platf {
     if (!g_restart_requested.exchange(true, std::memory_order_acq_rel)) {
       atexit(restart_on_exit);
     }
+    lifetime::exit_sunshine(0, true);
+  }
+
+  void finish_macos_update_exit() {
+    // Exit normally with status 0 without registering atexit(restart_on_exit) or marking
+    // "restart" in vibepollo.lock. The armed out-of-process updater waits via kqueue for
+    // this PID to exit completely, performs the atomic bundle swap, and relaunches via open(1).
     lifetime::exit_sunshine(0, true);
   }
 

@@ -1,5 +1,206 @@
 import AppKit
+import Combine
+import QuartzCore
 import SwiftUI
+
+// MARK: - 0. Native macOS Determinate Software Update Progress Bar
+
+/// Wraps AppKit's native determinate `NSProgressIndicator` (identical to macOS System Settings
+/// Software Update) so updates progress continuously left-to-right with macOS's native forward
+/// bar fill and smooth `NSAnimationContext` easing—never falling back to an indeterminate
+/// left-to-right bouncing bar.
+private struct MacOSSoftwareUpdateProgressBar: NSViewRepresentable {
+  var value: Double
+
+  func makeNSView(context: Context) -> NSProgressIndicator {
+    let indicator = NSProgressIndicator()
+    indicator.style = .bar
+    indicator.isIndeterminate = false
+    indicator.minValue = 0.0
+    indicator.maxValue = 1.0
+    indicator.controlSize = .regular
+    indicator.usesThreadedAnimation = true
+    indicator.setContentHuggingPriority(.defaultLow, for: .horizontal)
+    indicator.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+    indicator.doubleValue = max(0.0, min(1.0, value))
+    return indicator
+  }
+
+  func updateNSView(_ nsView: NSProgressIndicator, context: Context) {
+    let clamped = max(0.0, min(1.0, value))
+    if nsView.isIndeterminate {
+      nsView.isIndeterminate = false
+    }
+    if clamped < nsView.doubleValue - 0.05 {
+      // Explicit reset for a brand-new update run.
+      nsView.doubleValue = clamped
+      return
+    }
+    if abs(nsView.doubleValue - clamped) < 0.0005 {
+      return
+    }
+    NSAnimationContext.runAnimationGroup { ctx in
+      ctx.duration = 0.24
+      ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+      ctx.allowsImplicitAnimation = true
+      nsView.animator().doubleValue = clamped
+    }
+  }
+}
+
+@MainActor
+private final class SoftwareUpdateProgressDriver: ObservableObject {
+  @Published private(set) var displayedProgress: Double = 0.02
+
+  private var targetFloor: Double = 0.02
+  private var softCeiling: Double = 0.08
+  private var stageStartedAt: Date = Date()
+  private var currentStageKey: String = ""
+  private var timer: Timer?
+
+  func sync(snapshot u: SoftwareUpdateSnapshot) {
+    let total = max(u.totalBytes, u.assetSize)
+    let downloaded = max(0, min(u.downloadedBytes, total > 0 ? total : u.downloadedBytes))
+    let stageKey = "\(u.phase):\(u.installStage)"
+    if stageKey != currentStageKey {
+      currentStageKey = stageKey
+      stageStartedAt = Date()
+    }
+
+    let (floorVal, ceilingVal) = stageBounds(
+      phase: u.phase,
+      installStage: u.installStage,
+      backendProgress: u.progress,
+      downloaded: downloaded,
+      total: total
+    )
+    targetFloor = max(targetFloor, floorVal)
+    softCeiling = max(targetFloor, ceilingVal)
+
+    if u.phase == "restarting" {
+      displayedProgress = 1.0
+    } else if displayedProgress < targetFloor {
+      displayedProgress = targetFloor
+    }
+    ensureTimerRunning()
+  }
+
+  func reset() {
+    timer?.invalidate()
+    timer = nil
+    displayedProgress = 0.02
+    targetFloor = 0.02
+    softCeiling = 0.08
+    currentStageKey = ""
+  }
+
+  private func ensureTimerRunning() {
+    guard timer == nil else { return }
+    timer = Timer.scheduledTimer(withTimeInterval: 1.0 / 15.0, repeats: true) { [weak self] _ in
+      Task { @MainActor [weak self] in
+        self?.tick()
+      }
+    }
+  }
+
+  private func tick() {
+    let elapsed = max(0.0, Date().timeIntervalSince(stageStartedAt))
+    let headroom = max(0.0, softCeiling - targetFloor)
+    // Gentle asymptotic glide toward the stage ceiling (matches macOS "Preparing update…" feel).
+    let creep = targetFloor + headroom * (1.0 - exp(-elapsed / 3.2))
+    let next = min(softCeiling, max(displayedProgress, creep))
+    if next - displayedProgress >= 0.0008 {
+      displayedProgress = next
+    }
+  }
+
+  private func stageBounds(
+    phase: String,
+    installStage: String,
+    backendProgress: Double,
+    downloaded: Int64,
+    total: Int64
+  ) -> (Double, Double) {
+    switch phase {
+    case "downloading":
+      if total > 0 && downloaded > 0 {
+        let fraction = min(1.0, max(0.0, Double(downloaded) / Double(total)))
+        let exact = 0.03 + fraction * 0.57
+        return (exact, min(0.60, exact + 0.01))
+      }
+      return (max(0.03, backendProgress), 0.09)
+    case "verifying":
+      return (max(0.62, backendProgress), 0.67)
+    case "installing":
+      let base = max(0.68, backendProgress)
+      switch installStage {
+      case "mounting":
+        return (base, 0.74)
+      case "verifying_signature":
+        return (base, base >= 0.85 ? 0.91 : 0.81)
+      case "copying":
+        return (base, 0.87)
+      case "replacing":
+        return (base, 0.94)
+      case "finalizing":
+        return (base, 0.97)
+      default:
+        return (base, min(0.95, base + 0.06))
+      }
+    case "restarting":
+      return (1.0, 1.0)
+    default:
+      return (max(0.02, backendProgress), max(0.06, backendProgress))
+    }
+  }
+}
+
+private struct SoftwareUpdateProgressRow: View {
+  let snapshot: SoftwareUpdateSnapshot
+  let l10n: L10n
+  let appIconImage: NSImage
+  let caption: String
+  let onCancel: () -> Void
+
+  @StateObject private var driver = SoftwareUpdateProgressDriver()
+
+  var body: some View {
+    HStack(alignment: .center, spacing: 13) {
+      Image(nsImage: appIconImage)
+        .resizable()
+        .interpolation(.high)
+        .frame(width: 44, height: 44)
+
+      VStack(alignment: .leading, spacing: 5) {
+        Text(snapshot.availableVersion.isEmpty ? "Vibepollo" : "Vibepollo \(snapshot.availableVersion)")
+          .font(.system(size: 13.5, weight: .semibold))
+
+        MacOSSoftwareUpdateProgressBar(value: driver.displayedProgress)
+          .frame(maxWidth: .infinity, minHeight: 14, maxHeight: 16)
+
+        Text(caption)
+          .font(.system(size: 11.5))
+          .foregroundStyle(.secondary)
+          .monospacedDigit()
+      }
+
+      if snapshot.phase == "downloading" {
+        Spacer(minLength: 8)
+        Button(l10n.pick("취소", "Cancel"), action: onCancel)
+      }
+    }
+    .padding(.vertical, 6)
+    .onAppear {
+      driver.sync(snapshot: snapshot)
+    }
+    .onChange(of: snapshot) { _, newValue in
+      driver.sync(snapshot: newValue)
+    }
+    .onDisappear {
+      driver.reset()
+    }
+  }
+}
 
 // MARK: - 1. 소프트웨어 업데이트 하위 페이지 (Apple macOS Software Update 1:1)
 
@@ -462,48 +663,15 @@ struct SoftwareUpdateSubView: View {
 
   @ViewBuilder
   private var installingProgressView: some View {
-    let total = max(u.totalBytes, u.assetSize)
-    let downloaded = max(0, min(u.downloadedBytes, total > 0 ? total : u.downloadedBytes))
-
-    HStack(alignment: .center, spacing: 13) {
-      Image(nsImage: appIconImage)
-        .resizable()
-        .interpolation(.high)
-        .frame(width: 44, height: 44)
-
-      VStack(alignment: .leading, spacing: 6) {
-        Text(u.availableVersion.isEmpty ? "Vibepollo" : "Vibepollo \(u.availableVersion)")
-          .font(.system(size: 13.5, weight: .semibold))
-
-        if u.phase == "downloading" && total > 0 {
-          ProgressView(value: Double(downloaded), total: Double(total))
-            .progressViewStyle(.linear)
-          Text(
-            l10n.pick(
-              "업데이트 다운로드 중… — \(SoftwareUpdateTextHelper.formatBytes(downloaded)) / \(SoftwareUpdateTextHelper.formatBytes(total))",
-              "Downloading update… — \(SoftwareUpdateTextHelper.formatBytes(downloaded)) of \(SoftwareUpdateTextHelper.formatBytes(total))"
-            )
-          )
-          .font(.system(size: 11.5))
-          .foregroundStyle(.secondary)
-          .monospacedDigit()
-        } else {
-          ProgressView()
-            .progressViewStyle(.linear)
-          Text(progressPhaseCaption)
-            .font(.system(size: 11.5))
-            .foregroundStyle(.secondary)
-        }
+    SoftwareUpdateProgressRow(
+      snapshot: u,
+      l10n: l10n,
+      appIconImage: appIconImage,
+      caption: progressPhaseCaption,
+      onCancel: {
+        store.cancelUpdateDownload()
       }
-
-      if u.phase == "downloading" {
-        Spacer(minLength: 8)
-        Button(l10n.pick("취소", "Cancel")) {
-          store.cancelUpdateDownload()
-        }
-      }
-    }
-    .padding(.vertical, 6)
+    )
   }
 
   @ViewBuilder
@@ -544,17 +712,32 @@ struct SoftwareUpdateSubView: View {
   }
 
   private var progressPhaseCaption: String {
+    let total = max(u.totalBytes, u.assetSize)
+    let downloaded = max(0, min(u.downloadedBytes, total > 0 ? total : u.downloadedBytes))
     switch u.phase {
     case "downloading":
-      return l10n.pick("업데이트 다운로드 중…", "Downloading update…")
+      if total > 0 && downloaded > 0 {
+        return l10n.pick(
+          "업데이트 다운로드 중… — \(SoftwareUpdateTextHelper.formatBytes(downloaded)) / \(SoftwareUpdateTextHelper.formatBytes(total))",
+          "Downloading update… — \(SoftwareUpdateTextHelper.formatBytes(downloaded)) of \(SoftwareUpdateTextHelper.formatBytes(total))"
+        )
+      }
+      return l10n.pick("다운로드 준비 중…", "Preparing download…")
     case "verifying":
-      return l10n.pick("업데이트 무결성 및 코드 서명 검증 중…", "Verifying update integrity and signature…")
+      return l10n.pick("업데이트 확인 중…", "Verifying update…")
     case "installing":
-      return l10n.pick("업데이트 준비 및 설치 중…", "Preparing and installing update…")
+      switch u.installStage {
+      case "verifying_signature":
+        return l10n.pick("코드 서명 확인 중…", "Verifying code signature…")
+      case "replacing", "finalizing":
+        return l10n.pick("업데이트 설치 중…", "Installing update…")
+      default:
+        return l10n.pick("업데이트 준비 중…", "Preparing update…")
+      }
     case "restarting":
       return l10n.pick("Vibepollo 재시작 중…", "Restarting Vibepollo…")
     default:
-      return l10n.pick("처리 중…", "Working…")
+      return l10n.pick("업데이트 준비 중…", "Preparing update…")
     }
   }
 

@@ -122,6 +122,7 @@ namespace platf {
   inline constexpr std::string_view remove_loginscreen_agent_arg = "--macos-remove-loginscreen-agent";
   inline constexpr std::string_view aqua_handoff_arg = "--macos-aqua-handoff";
   inline constexpr std::string_view install_update_arg = "--macos-install-update";
+  inline constexpr std::string_view finish_update_arg = "--macos-finish-update";
 
   /**
    * @brief Whether this process is running inside the pre-login macOS LoginWindow session.
@@ -184,21 +185,43 @@ namespace platf {
 
   /**
    * @brief Privileged helper entrypoint invoked with administrator rights to atomically replace a
-   *        root-owned `/Applications/Vibepollo.app` bundle from a verified mounted DMG bundle.
+   *        root-owned `/Applications/Vibepollo.app` bundle (either immediately or after parent exit).
    */
   int run_macos_update_helper(int argc, char *argv[]);
+
+  /**
+   * @brief Detached out-of-process updater entrypoint (Sparkle-style) that waits for the exiting
+   *        parent Vibepollo PID via kqueue, atomically swaps the staged `.app` bundle on disk,
+   *        refreshes LaunchServices, and launches the updated app via `/usr/bin/open`.
+   */
+  int run_macos_finish_update_helper(int argc, char *argv[]);
 
   /**
    * @brief Check whether this running process resides inside a writable/updatable `.app` bundle.
    */
   bool can_self_update_macos_bundle(std::string *out_bundle_path = nullptr, std::string *out_reason = nullptr);
 
+  using update_progress_cb_t = std::function<void(int progress_permille, std::string_view stage)>;
+
   /**
-   * @brief Mount a verified `.dmg`, validate code signatures and bundle/team identity, atomically
-   *        swap the `.app` bundle in place (prompting for macOS administrator credentials if needed),
-   *        and stage the new executable path for `platf::restart()`.
+   * @brief Mount a verified `.dmg`, validate code signatures and bundle/team identity, stage the
+   *        updated `.app` bundle without touching the running bundle on disk, and arm a detached
+   *        out-of-process updater helper that completes the atomic swap and LaunchServices relaunch
+   *        once the current process exits cleanly.
    */
-  bool install_macos_update_dmg(const std::string &dmg_path, std::string &out_error_code, std::string &out_error_detail);
+  bool install_macos_update_dmg(
+    const std::string &dmg_path,
+    std::string &out_error_code,
+    std::string &out_error_detail,
+    const update_progress_cb_t &progress_cb = {},
+    bool reopen_settings_ui = false
+  );
+
+  /**
+   * @brief Request a clean normal exit (`exit code 0`, no in-place `POSIX_SPAWN_SETEXEC`) after
+   *        `install_macos_update_dmg()` has armed the out-of-process updater helper.
+   */
+  void finish_macos_update_exit();
 
   /**
    * @brief Record a one-shot native Settings route to reopen immediately after `platf::restart()`.

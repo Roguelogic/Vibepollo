@@ -132,6 +132,8 @@ struct SoftwareUpdateSnapshot: Codable, Equatable {
   var assetSize: Int64
   var downloadedBytes: Int64
   var totalBytes: Int64
+  var progress: Double = 0.0
+  var installStage: String = ""
   var lastCheckedUnix: Int64
   var scheduledOnIdle: Bool
   var checkInProgress: Bool
@@ -164,6 +166,8 @@ struct SoftwareUpdateSnapshot: Codable, Equatable {
     assetSize: 0,
     downloadedBytes: 0,
     totalBytes: 0,
+    progress: 0.0,
+    installStage: "",
     lastCheckedUnix: 0,
     scheduledOnIdle: false,
     checkInProgress: false,

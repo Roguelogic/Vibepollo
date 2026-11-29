@@ -52,6 +52,7 @@ namespace update {
       std::atomic<int> phase {static_cast<int>(phase_e::idle)};
       std::atomic<std::int64_t> downloaded_bytes {0};
       std::atomic<std::int64_t> total_bytes {0};
+      std::atomic<int> install_progress_permille {0};
       std::atomic<std::int64_t> last_checked_unix {0};
       std::atomic<bool> scheduled_on_idle {false};
       std::atomic<bool> cancel_requested {false};
@@ -59,11 +60,27 @@ namespace update {
       release_info_t available_release;
       asset_info_t target_asset;
       std::string downloaded_dmg_path;
+      std::string install_stage;
       std::string error_code;
       std::string error_detail;
     };
 
     runtime_state_t g_runtime;
+
+    void set_install_progress(int permille, std::string_view stage) {
+      g_runtime.install_progress_permille.store(std::clamp(permille, 0, 1000), std::memory_order_release);
+      std::lock_guard lock {g_runtime.mutex};
+      g_runtime.install_stage.assign(stage);
+    }
+
+    void update_download_progress_permille(std::int64_t downloaded, std::int64_t total) {
+      int permille = 30;
+      if (total > 0 && downloaded > 0) {
+        const auto scaled = (std::min(downloaded, total) * 570) / total;
+        permille = static_cast<int>(30 + scaled);
+      }
+      g_runtime.install_progress_permille.store(std::clamp(permille, 30, 600), std::memory_order_release);
+    }
 
     std::int64_t current_unix_seconds() {
       return std::chrono::duration_cast<std::chrono::seconds>(
@@ -439,6 +456,8 @@ namespace update {
           g_runtime.downloaded_dmg_path.clear();
           g_runtime.downloaded_bytes.store(0, std::memory_order_relaxed);
           g_runtime.total_bytes.store(0, std::memory_order_relaxed);
+          g_runtime.install_progress_permille.store(0, std::memory_order_release);
+          g_runtime.install_stage.clear();
           g_runtime.scheduled_on_idle.store(false, std::memory_order_relaxed);
           g_runtime.phase.store(static_cast<int>(phase_e::up_to_date), std::memory_order_release);
           should_prune_update_cache = true;
@@ -451,6 +470,8 @@ namespace update {
             g_runtime.downloaded_dmg_path = candidate_cache.string();
             g_runtime.downloaded_bytes.store(g_runtime.target_asset.size, std::memory_order_relaxed);
             g_runtime.total_bytes.store(g_runtime.target_asset.size, std::memory_order_relaxed);
+            g_runtime.install_progress_permille.store(650, std::memory_order_release);
+            g_runtime.install_stage = "downloaded";
             g_runtime.phase.store(static_cast<int>(phase_e::downloaded), std::memory_order_release);
             if (auto_check && auto_download && auto_install) {
               should_auto_install_now = is_host_idle_for_install(false);
@@ -459,6 +480,8 @@ namespace update {
             g_runtime.downloaded_dmg_path.clear();
             g_runtime.downloaded_bytes.store(0, std::memory_order_relaxed);
             g_runtime.total_bytes.store(g_runtime.target_asset.size, std::memory_order_relaxed);
+            g_runtime.install_progress_permille.store(0, std::memory_order_release);
+            g_runtime.install_stage.clear();
             g_runtime.phase.store(static_cast<int>(phase_e::available), std::memory_order_release);
             should_prune_update_cache = true;
             if (auto_check && auto_download && rtsp_stream::session_count() == 0) {
@@ -515,6 +538,7 @@ namespace update {
       }
       sink->written += static_cast<std::int64_t>(total);
       g_runtime.downloaded_bytes.store(sink->written, std::memory_order_relaxed);
+      update_download_progress_permille(sink->written, g_runtime.total_bytes.load(std::memory_order_relaxed));
       return total;
     }
 
@@ -527,6 +551,10 @@ namespace update {
       }
       if (dlnow >= 0) {
         g_runtime.downloaded_bytes.store(static_cast<std::int64_t>(dlnow), std::memory_order_relaxed);
+        update_download_progress_permille(
+          static_cast<std::int64_t>(dlnow),
+          dltotal > 0 ? static_cast<std::int64_t>(dltotal) : g_runtime.total_bytes.load(std::memory_order_relaxed)
+        );
       }
       return 0;
     }
@@ -557,6 +585,8 @@ namespace update {
           const fs::path existing {g_runtime.downloaded_dmg_path};
           if (verify_cached_dmg(existing, asset)) {
             out_dmg_path = existing.string();
+            g_runtime.install_progress_permille.store(650, std::memory_order_release);
+            g_runtime.install_stage = "downloaded";
             g_runtime.phase.store(static_cast<int>(phase_e::downloaded), std::memory_order_release);
             return true;
           }
@@ -581,6 +611,8 @@ namespace update {
         g_runtime.downloaded_dmg_path = final_path.string();
         g_runtime.downloaded_bytes.store(asset.size, std::memory_order_relaxed);
         g_runtime.total_bytes.store(asset.size, std::memory_order_relaxed);
+        g_runtime.install_progress_permille.store(650, std::memory_order_release);
+        g_runtime.install_stage = "downloaded";
         g_runtime.phase.store(static_cast<int>(phase_e::downloaded), std::memory_order_release);
         out_dmg_path = final_path.string();
         return true;
@@ -590,6 +622,7 @@ namespace update {
       g_runtime.cancel_requested.store(false, std::memory_order_relaxed);
       g_runtime.downloaded_bytes.store(0, std::memory_order_relaxed);
       g_runtime.total_bytes.store(asset.size, std::memory_order_relaxed);
+      set_install_progress(30, "downloading"sv);
       g_runtime.phase.store(static_cast<int>(phase_e::downloading), std::memory_order_release);
 
       populate_sha256_from_sums_if_missing(asset, rel);
@@ -667,6 +700,7 @@ namespace update {
         return false;
       }
 
+      set_install_progress(620, "verifying"sv);
       g_runtime.phase.store(static_cast<int>(phase_e::verifying), std::memory_order_release);
 
       if (asset.size > 0 && sink.written != asset.size) {
@@ -709,6 +743,8 @@ namespace update {
         g_runtime.downloaded_dmg_path = final_path.string();
         g_runtime.downloaded_bytes.store(sink.written, std::memory_order_relaxed);
         g_runtime.total_bytes.store(sink.written, std::memory_order_relaxed);
+        g_runtime.install_progress_permille.store(650, std::memory_order_release);
+        g_runtime.install_stage = "downloaded";
         g_runtime.error_code.clear();
         g_runtime.error_detail.clear();
         g_runtime.phase.store(static_cast<int>(phase_e::downloaded), std::memory_order_release);
@@ -743,11 +779,22 @@ namespace update {
       }
 
 #ifdef __APPLE__
+      set_install_progress(660, "mounting"sv);
       g_runtime.phase.store(static_cast<int>(phase_e::installing), std::memory_order_release);
-      if (!platf::install_macos_update_dmg(dmg_path, err_code, err_detail)) {
+      if (!platf::install_macos_update_dmg(
+            dmg_path,
+            err_code,
+            err_detail,
+            [](int permille, std::string_view stage) {
+              set_install_progress(permille, stage);
+            },
+            reopen_settings_ui
+          )) {
         std::lock_guard lock {g_runtime.mutex};
         if (err_code == "auth_cancelled") {
           // User dismissed the macOS administrator password / Touch ID prompt: keep package ready.
+          g_runtime.install_progress_permille.store(650, std::memory_order_release);
+          g_runtime.install_stage = "downloaded";
           g_runtime.error_code.clear();
           g_runtime.error_detail.clear();
           g_runtime.phase.store(static_cast<int>(phase_e::downloaded), std::memory_order_release);
@@ -755,6 +802,8 @@ namespace update {
           std::error_code rm_ec;
           fs::remove(fs::path {dmg_path}, rm_ec);
           g_runtime.downloaded_dmg_path.clear();
+          g_runtime.install_progress_permille.store(0, std::memory_order_release);
+          g_runtime.install_stage.clear();
           g_runtime.error_code = err_code;
           g_runtime.error_detail = err_detail;
           g_runtime.scheduled_on_idle.store(false, std::memory_order_relaxed);
@@ -764,6 +813,7 @@ namespace update {
       }
 
       g_runtime.scheduled_on_idle.store(false, std::memory_order_relaxed);
+      set_install_progress(1000, "restarting"sv);
       g_runtime.phase.store(static_cast<int>(phase_e::restarting), std::memory_order_release);
 
       std::error_code rm_ec;
@@ -774,9 +824,9 @@ namespace update {
       }
 
       // Brief pause so SwiftUI renders "Restarting Vibepollo…" cleanly before teardown.
-      std::this_thread::sleep_for(350ms);
+      std::this_thread::sleep_for(300ms);
       proc::proc.terminate();
-      platf::restart();
+      platf::finish_macos_update_exit();
 #else
       (void) reopen_settings_ui;
       open_last_notified_release_page();
@@ -792,6 +842,7 @@ namespace update {
     snap.phase = static_cast<phase_e>(g_runtime.phase.load(std::memory_order_acquire));
     snap.downloaded_bytes = g_runtime.downloaded_bytes.load(std::memory_order_relaxed);
     snap.total_bytes = g_runtime.total_bytes.load(std::memory_order_relaxed);
+    snap.install_progress_permille = g_runtime.install_progress_permille.load(std::memory_order_acquire);
     snap.last_checked_unix = g_runtime.last_checked_unix.load(std::memory_order_acquire);
     snap.scheduled_on_idle = g_runtime.scheduled_on_idle.load(std::memory_order_relaxed);
     snap.check_in_progress = state.check_in_progress.load(std::memory_order_acquire);
@@ -800,6 +851,7 @@ namespace update {
     snap.available_release = g_runtime.available_release;
     snap.target_asset = g_runtime.target_asset;
     snap.downloaded_dmg_path = g_runtime.downloaded_dmg_path;
+    snap.install_stage = g_runtime.install_stage;
     snap.error_code = g_runtime.error_code;
     snap.error_detail = g_runtime.error_detail;
     return snap;

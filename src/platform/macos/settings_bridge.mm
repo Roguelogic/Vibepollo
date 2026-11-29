@@ -1362,6 +1362,8 @@ extern "C" void vibepollo_register_macos_native_ui(void) {
   out["assetSize"] = snap.target_asset.size;
   out["downloadedBytes"] = snap.downloaded_bytes;
   out["totalBytes"] = snap.total_bytes;
+  out["progress"] = static_cast<double>(std::clamp(snap.install_progress_permille, 0, 1000)) / 1000.0;
+  out["installStage"] = snap.install_stage;
   out["lastCheckedUnix"] = snap.last_checked_unix;
   out["scheduledOnIdle"] = snap.scheduled_on_idle;
   out["checkInProgress"] = snap.check_in_progress;

@@ -53,6 +53,8 @@ namespace update {
     asset_info_t target_asset;
     std::int64_t downloaded_bytes {0};
     std::int64_t total_bytes {0};
+    int install_progress_permille {0};  ///< Monotonic 0..1000 progress across download, verify, install, restart
+    std::string install_stage;  ///< Sub-stage label (mounting, verifying_signature, copying, replacing, finalizing)
     std::int64_t last_checked_unix {0};
     bool scheduled_on_idle {false};
     bool check_in_progress {false};

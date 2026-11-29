@@ -215,7 +215,7 @@ final class HostStore: ObservableObject {
     let needsFastPoll = softwareUpdate.isBusy
     if needsFastPoll {
       guard fastUpdateTimer == nil else { return }
-      fastUpdateTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
+      fastUpdateTimer = Timer.scheduledTimer(withTimeInterval: 0.12, repeats: true) { [weak self] _ in
         Task { @MainActor [weak self] in
           self?.refreshSoftwareUpdate()
         }
