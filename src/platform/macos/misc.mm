@@ -1739,219 +1739,19 @@ namespace platf {
   }
 
   namespace {
-    std::atomic<int> g_instance_lock_fd {-1};
-    std::atomic<bool> g_restart_requested {false};
-
     fs::path instance_lock_path() {
       return appdata() / "vibepollo.lock";
     }
 
-    struct lock_record_t {
-      pid_t pid = 0;
-      std::string role;
-    };
-
-    lock_record_t parse_lock_record(std::string_view text) {
-      lock_record_t out {};
-      const auto first_non_ws = text.find_first_not_of(" \t\r\n");
-      if (first_non_ws == std::string_view::npos) {
-        return out;
-      }
-      text.remove_prefix(first_non_ws);
-      char *end_ptr = nullptr;
-      const long parsed = std::strtol(std::string {text}.c_str(), &end_ptr, 10);
-      if (parsed > 0) {
-        out.pid = static_cast<pid_t>(parsed);
-      }
-      const auto space = text.find_first_of(" \t");
-      if (space != std::string_view::npos) {
-        auto rest = text.substr(space);
-        const auto role_start = rest.find_first_not_of(" \t");
-        if (role_start != std::string_view::npos) {
-          rest.remove_prefix(role_start);
-          const auto role_end = rest.find_first_of(" \t\r\n");
-          out.role = std::string {role_end == std::string_view::npos ? rest : rest.substr(0, role_end)};
-        }
-      }
-      return out;
-    }
-
-    lock_record_t read_lock_record_fd(int fd) {
-      char buf[64] = {};
-      const ssize_t n = pread(fd, buf, sizeof(buf) - 1, 0);
-      if (n <= 0) {
-        return {};
-      }
-      return parse_lock_record(std::string_view {buf, static_cast<std::size_t>(n)});
-    }
-
-    void write_lock_record_fd(int fd, std::string_view role) {
-      const auto record = std::to_string(getpid()) + " " + std::string {role} + "\n";
-      if (ftruncate(fd, 0) != 0 || pwrite(fd, record.data(), record.size(), 0) < 0) {
-        BOOST_LOG(warning) << "Couldn't record this process in "sv << instance_lock_path();
-      }
-    }
-
     // Whether another process holds the instance lock.
-    bool instance_lock_held_elsewhere(bool *out_held_by_agent = nullptr) {
-      if (out_held_by_agent != nullptr) {
-        *out_held_by_agent = false;
-      }
-      int fd = open(instance_lock_path().c_str(), O_RDONLY | O_CLOEXEC);
+    bool instance_lock_held_elsewhere() {
+      const int fd = open(instance_lock_path().c_str(), O_RDONLY | O_CLOEXEC);
       if (fd < 0) {
         return false;
       }
       const bool held = flock(fd, LOCK_EX | LOCK_NB) != 0;
-      if (held && out_held_by_agent != nullptr) {
-        const auto rec = read_lock_record_fd(fd);
-        *out_held_by_agent = rec.role == "agent";
-      }
       close(fd);
       return held;
-    }
-
-    void kickstart_loginscreen_agent_async() {
-      const std::string service = "gui/" + std::to_string(geteuid()) + "/" + std::string {loginscreen_label};
-      std::thread([service]() {
-        posix_spawn_file_actions_t actions;
-        posix_spawn_file_actions_init(&actions);
-        posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
-        posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, "/dev/null", O_WRONLY, 0);
-        posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
-
-        char arg0[] = "/bin/launchctl";
-        char arg1[] = "kickstart";
-        std::vector<char> arg2(service.begin(), service.end());
-        arg2.push_back('\0');
-        char *argv[] = {arg0, arg1, arg2.data(), nullptr};
-
-        pid_t pid = -1;
-        const int rc = posix_spawn(&pid, "/bin/launchctl", &actions, nullptr, argv, *_NSGetEnviron());
-        posix_spawn_file_actions_destroy(&actions);
-        if (rc == 0 && pid > 0) {
-          int status = 0;
-          while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
-        }
-      }).detach();
-    }
-
-    /**
-     * @brief Keeps a launchd-managed Aqua agent alive in low-overhead standby while an
-     *        unmanaged `.app` copy holds `vibepollo.lock`.
-     * @return `true` if this agent should exit cleanly (user quit or termination signal);
-     *         `false` if the active copy exited unexpectedly and this agent took over the lock.
-     */
-    bool supervise_active_instance_until_exit() {
-      std::error_code ec;
-      fs::create_directories(appdata(), ec);
-      const auto path = instance_lock_path();
-
-      const int kq = kqueue();
-      if (kq < 0) {
-        BOOST_LOG(warning) << "Couldn't create kqueue for launchd standby supervision: "sv << strerror(errno);
-        return true;
-      }
-
-      sigset_t block_mask;
-      sigset_t old_mask;
-      sigemptyset(&block_mask);
-      sigaddset(&block_mask, SIGTERM);
-      sigaddset(&block_mask, SIGINT);
-      pthread_sigmask(SIG_BLOCK, &block_mask, &old_mask);
-
-      struct kevent sig_events[2] {};
-      EV_SET(&sig_events[0], SIGTERM, EVFILT_SIGNAL, EV_ADD | EV_ENABLE, 0, 0, nullptr);
-      EV_SET(&sig_events[1], SIGINT, EVFILT_SIGNAL, EV_ADD | EV_ENABLE, 0, 0, nullptr);
-      kevent(kq, sig_events, 2, nullptr, 0, nullptr);
-
-      auto cleanup = [&]() {
-        close(kq);
-        pthread_sigmask(SIG_SETMASK, &old_mask, nullptr);
-      };
-
-      BOOST_LOG(info) << "Another Vibepollo instance is already running; entering launchd standby supervision for automatic crash recovery"sv;
-
-      while (true) {
-        int fd = open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
-        if (fd < 0) {
-          BOOST_LOG(warning) << "Standby supervisor couldn't open "sv << path << ": "sv << strerror(errno);
-          cleanup();
-          return true;
-        }
-
-        if (flock(fd, LOCK_EX | LOCK_NB) == 0) {
-          const auto prev = read_lock_record_fd(fd);
-          if (prev.role == "quit") {
-            BOOST_LOG(info) << "Supervised Vibepollo instance (pid="sv << prev.pid << ") exited cleanly; standby supervisor exiting"sv;
-            close(fd);
-            cleanup();
-            return true;
-          }
-          if (prev.role == "restart") {
-            // In-place `execv` briefly drops O_CLOEXEC flock before re-acquiring it.
-            close(fd);
-            bool reacquired = false;
-            for (int attempt = 0; attempt < 20; ++attempt) {
-              std::this_thread::sleep_for(100ms);
-              if (instance_lock_held_elsewhere()) {
-                reacquired = true;
-                break;
-              }
-            }
-            if (reacquired) {
-              continue;
-            }
-            // Restart failed to come back; fall through to re-acquire and take over.
-            fd = open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
-            if (fd < 0 || flock(fd, LOCK_EX | LOCK_NB) != 0) {
-              if (fd >= 0) {
-                close(fd);
-              }
-              continue;
-            }
-          }
-
-          BOOST_LOG(warning)
-            << "Supervised Vibepollo instance (pid="sv << prev.pid << ", role="sv
-            << (prev.role.empty() ? "unknown"sv : std::string_view {prev.role})
-            << ") exited unexpectedly; taking over under launchd supervision"sv;
-          write_lock_record_fd(fd, "agent");
-          g_instance_lock_fd.store(fd, std::memory_order_release);
-          cleanup();
-          return false;
-        }
-
-        const auto holder = read_lock_record_fd(fd);
-        close(fd);
-
-        bool watching_pid = false;
-        if (holder.pid > 1 && holder.pid != getpid()) {
-          struct kevent proc_ev {};
-          EV_SET(&proc_ev, static_cast<uintptr_t>(holder.pid), EVFILT_PROC, EV_ADD | EV_ENABLE | EV_ONESHOT, NOTE_EXIT, 0, nullptr);
-          if (kevent(kq, &proc_ev, 1, nullptr, 0, nullptr) == 0) {
-            watching_pid = true;
-          } else if (errno == ESRCH) {
-            // Holder already exited between lock probe and EVFILT_PROC registration.
-            continue;
-          }
-        }
-
-        // Wait with zero busy-polling while EVFILT_PROC watches the active PID;
-        // use a short fallback timeout only if PID watch couldn't be attached.
-        struct timespec wait_ts {};
-        wait_ts.tv_sec = watching_pid ? 30 : 1;
-        wait_ts.tv_nsec = 0;
-
-        struct kevent triggered[4] {};
-        const int n = kevent(kq, nullptr, 0, triggered, 4, &wait_ts);
-        for (int i = 0; i < n; ++i) {
-          if (triggered[i].filter == EVFILT_SIGNAL) {
-            BOOST_LOG(info) << "Standby supervisor received signal "sv << triggered[i].ident << "; exiting cleanly"sv;
-            cleanup();
-            return true;
-          }
-        }
-      }
     }
 
     // Migrate existing installs from the legacy SMAppService LaunchAgent (which macOS delays by
@@ -1993,13 +1793,7 @@ namespace platf {
       return true;
     }
 
-    const bool lock_held = instance_lock_held_elsewhere();
-    if (lock_held) {
-      if (is_login_agent()) {
-        // Stay alive in low-overhead standby so if the running `.app` copy crashes,
-        // launchd supervision immediately takes over instead of leaving remote access dead.
-        return supervise_active_instance_until_exit();
-      }
+    if (instance_lock_held_elsewhere()) {
       BOOST_LOG(info) << "Another Vibepollo instance is already running; exiting cleanly"sv;
       return true;
     }
@@ -2008,18 +1802,13 @@ namespace platf {
   }
 
   bool acquire_instance_lock(std::chrono::milliseconds timeout) {
-    if (const int existing_fd = g_instance_lock_fd.load(std::memory_order_acquire); existing_fd >= 0) {
-      write_lock_record_fd(existing_fd, is_login_agent() ? "agent" : "app");
-      return true;
-    }
-
     std::error_code ec;
     fs::create_directories(appdata(), ec);
-    auto path = instance_lock_path();
+    const auto path = instance_lock_path();
 
     // Held until the process exits. O_CLOEXEC keeps launched apps from holding it after that, and
     // restarting from the menu bar closes it before re-executing.
-    int fd = open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    const int fd = open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
     if (fd < 0) {
       BOOST_LOG(warning) << "Couldn't open "sv << path << ", so not checking for other copies of Vibepollo: "sv << strerror(errno);
       return true;
@@ -2027,7 +1816,7 @@ namespace platf {
 
     if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
       BOOST_LOG(info) << "Waiting for another copy of Vibepollo to quit"sv;
-      auto deadline = std::chrono::steady_clock::now() + timeout;
+      const auto deadline = std::chrono::steady_clock::now() + timeout;
       while (flock(fd, LOCK_EX | LOCK_NB) != 0) {
         if (std::chrono::steady_clock::now() >= deadline) {
           close(fd);
@@ -2037,24 +1826,11 @@ namespace platf {
       }
     }
 
-    g_instance_lock_fd.store(fd, std::memory_order_release);
-    write_lock_record_fd(fd, is_login_agent() ? "agent" : "app");
-
-    // If an unmanaged `.app` instance acquired the lock while the system LaunchAgent is installed,
-    // wake the LaunchAgent so it stands by as a crash-recovery supervisor.
-    if (!is_login_agent() && !is_loginwindow_session() && loginscreen_agent_enabled()) {
-      kickstart_loginscreen_agent_async();
+    const auto pid = std::to_string(getpid()) + "\n";
+    if (ftruncate(fd, 0) != 0 || pwrite(fd, pid.data(), pid.size(), 0) < 0) {
+      BOOST_LOG(warning) << "Couldn't record this process in "sv << path;
     }
     return true;
-  }
-
-  void mark_clean_shutdown() {
-    const int fd = g_instance_lock_fd.load(std::memory_order_acquire);
-    if (fd < 0) {
-      return;
-    }
-    const bool restarting = g_restart_requested.load(std::memory_order_acquire);
-    write_lock_record_fd(fd, restarting ? "restart" : "quit");
   }
 
   namespace {
@@ -2551,16 +2327,17 @@ namespace platf {
 
   void restart() {
     // Gracefully clean up and restart ourselves instead of exiting
-    if (!g_restart_requested.exchange(true, std::memory_order_acq_rel)) {
+    static std::atomic<bool> restart_registered {false};
+    if (!restart_registered.exchange(true, std::memory_order_acq_rel)) {
       atexit(restart_on_exit);
     }
     lifetime::exit_sunshine(0, true);
   }
 
   void finish_macos_update_exit() {
-    // Exit normally with status 0 without registering atexit(restart_on_exit) or marking
-    // "restart" in vibepollo.lock. The armed out-of-process updater waits via kqueue for
-    // this PID to exit completely, performs the atomic bundle swap, and relaunches via open(1).
+    // Exit normally with status 0 without registering atexit(restart_on_exit). The armed
+    // out-of-process updater waits via kqueue for this PID to exit completely, performs the
+    // atomic bundle swap, and relaunches via open(1).
     lifetime::exit_sunshine(0, true);
   }
 
@@ -3019,13 +2796,10 @@ namespace platf {
       }
     }
 
-    // Set DSCP (when requested) and L4S ECN `ECT(1)` (0x01, RFC 9331) on outgoing video UDP
-    // packets so Apple/L4S-capable Wi-Fi APs and clients apply low-latency AQM without drops.
-    const int ecn_bits = (data_type == qos_data_type_e::video) ? 0x01 : 0x00;
-    int dscp = 0;
     if (dscp_tagging) {
       // The specific DSCP values here are chosen to be consistent with Windows,
       // except that we use CS6 instead of CS7 for audio traffic.
+      int dscp = 0;
       switch (data_type) {
         case qos_data_type_e::video:
           dscp = 40;
@@ -3037,16 +2811,16 @@ namespace platf {
           BOOST_LOG(error) << "Unknown traffic type: "sv << (int) data_type;
           break;
       }
-    }
 
-    const int tos = (dscp << 2) | ecn_bits;
-    if (tos != 0) {
-      const int level = address.is_v6() ? IPPROTO_IPV6 : IPPROTO_IP;
-      const int option = address.is_v6() ? IPV6_TCLASS : IP_TOS;
-      if (setsockopt(sockfd, level, option, &tos, sizeof(tos)) == 0) {
-        reset_options.emplace_back(std::make_tuple(level, option, 0));
-      } else {
-        BOOST_LOG(error) << "Failed to set TOS/TCLASS: "sv << errno;
+      if (dscp) {
+        const int tos = dscp << 2;
+        const int level = address.is_v6() ? IPPROTO_IPV6 : IPPROTO_IP;
+        const int option = address.is_v6() ? IPV6_TCLASS : IP_TOS;
+        if (setsockopt(sockfd, level, option, &tos, sizeof(tos)) == 0) {
+          reset_options.emplace_back(std::make_tuple(level, option, 0));
+        } else {
+          BOOST_LOG(error) << "Failed to set TOS/TCLASS: "sv << errno;
+        }
       }
     }
 
@@ -3153,221 +2927,6 @@ namespace platf {
     return {};
   }
 }  // namespace platf
-
-@interface VibepolloPenHoverView: NSView
-@property (nonatomic, assign) int distanceStep;
-@property (nonatomic, assign) BOOL eraserMode;
-@end
-
-@implementation VibepolloPenHoverView
-- (BOOL)isOpaque {
-  return NO;
-}
-
-- (void)drawRect:(NSRect)dirtyRect {
-  (void) dirtyRect;
-  CGContextRef ctx = NSGraphicsContext.currentContext.CGContext;
-  if (!ctx) {
-    return;
-  }
-  CGContextClearRect(ctx, self.bounds);
-  const CGFloat cx = NSMidX(self.bounds);
-  const CGFloat cy = NSMidY(self.bounds);
-
-  if (self.eraserMode) {
-    // Windows-style hollow circular eraser tip with high-contrast dual ring.
-    const CGFloat r = 5.8;
-    CGContextSetRGBStrokeColor(ctx, 0.08, 0.08, 0.10, 0.88);
-    CGContextSetLineWidth(ctx, 2.6);
-    CGContextStrokeEllipseInRect(ctx, CGRectMake(cx - r, cy - r, r * 2.0, r * 2.0));
-
-    CGContextSetRGBStrokeColor(ctx, 1.0, 1.0, 1.0, 0.96);
-    CGContextSetLineWidth(ctx, 1.4);
-    CGContextStrokeEllipseInRect(ctx, CGRectMake(cx - r, cy - r, r * 2.0, r * 2.0));
-    return;
-  }
-
-  // Subtle distance-reactive outer hover ring (tightens toward the tip as Pencil approaches glass).
-  const CGFloat norm = std::clamp<CGFloat>(self.distanceStep / 8.0, 0.0, 1.0);
-  if (self.distanceStep > 0) {
-    const CGFloat haloR = 4.6 + norm * 3.6;
-    const CGFloat haloAlpha = 0.58 - norm * 0.22;
-    CGContextSetRGBStrokeColor(ctx, 0.06, 0.06, 0.08, haloAlpha * 0.55);
-    CGContextSetLineWidth(ctx, 1.8);
-    CGContextStrokeEllipseInRect(ctx, CGRectMake(cx - haloR, cy - haloR, haloR * 2.0, haloR * 2.0));
-
-    CGContextSetRGBStrokeColor(ctx, 1.0, 1.0, 1.0, haloAlpha);
-    CGContextSetLineWidth(ctx, 1.0);
-    CGContextStrokeEllipseInRect(ctx, CGRectMake(cx - haloR, cy - haloR, haloR * 2.0, haloR * 2.0));
-  }
-
-  // Windows 11-style crisp precision stylus dot: high-contrast dark border + bright white core,
-  // clearly distinct from the macOS mouse arrow and readable on both dark and light surfaces.
-  const CGFloat outerR = 3.1;
-  CGContextSetRGBFillColor(ctx, 0.07, 0.07, 0.09, 0.94);
-  CGContextFillEllipseInRect(ctx, CGRectMake(cx - outerR, cy - outerR, outerR * 2.0, outerR * 2.0));
-
-  const CGFloat innerR = 1.95;
-  CGContextSetRGBFillColor(ctx, 1.0, 1.0, 1.0, 0.99);
-  CGContextFillEllipseInRect(ctx, CGRectMake(cx - innerR, cy - innerR, innerR * 2.0, innerR * 2.0));
-}
-@end
-
-namespace {
-  struct pen_hover_overlay_state_t {
-    std::mutex mutex;
-    bool visible = false;
-    double cg_x = 0.0;
-    double cg_y = 0.0;
-    int distance_step = 0;
-    bool eraser = false;
-    bool dispatch_pending = false;
-  };
-
-  pen_hover_overlay_state_t &pen_hover_state() {
-    static pen_hover_overlay_state_t s;
-    return s;
-  }
-
-  void apply_pen_hover_on_main() {
-    static NSWindow *sWindow = nil;
-    static VibepolloPenHoverView *sView = nil;
-    constexpr CGFloat kWinSize = 28.0;
-
-    bool visible = false;
-    double cg_x = 0.0;
-    double cg_y = 0.0;
-    int distance_step = 0;
-    bool eraser = false;
-    {
-      auto &st = pen_hover_state();
-      std::lock_guard lock(st.mutex);
-      st.dispatch_pending = false;
-      visible = st.visible;
-      cg_x = st.cg_x;
-      cg_y = st.cg_y;
-      distance_step = st.distance_step;
-      eraser = st.eraser;
-    }
-
-    if (!visible) {
-      if (sWindow != nil) {
-        if (sWindow.alphaValue > 0.0) {
-          [sWindow setAlphaValue:0.0];
-        }
-        if (sWindow.visible) {
-          [sWindow orderOut:nil];
-        }
-      }
-      return;
-    }
-
-    platf::ensure_appkit_session();
-    if (sWindow == nil) {
-      NSRect rect = NSMakeRect(0, 0, kWinSize, kWinSize);
-      sWindow = [[NSWindow alloc] initWithContentRect:rect
-                                            styleMask:NSWindowStyleMaskBorderless
-                                              backing:NSBackingStoreBuffered
-                                                defer:NO];
-      [sWindow setReleasedWhenClosed:NO];
-      [sWindow setOpaque:NO];
-      [sWindow setBackgroundColor:NSColor.clearColor];
-      [sWindow setHasShadow:NO];
-      [sWindow setIgnoresMouseEvents:YES];
-      [sWindow setHidesOnDeactivate:NO];
-      [sWindow setCanHide:NO];
-      [sWindow setExcludedFromWindowsMenu:YES];
-      [sWindow setRestorable:NO];
-      [sWindow setTabbingMode:NSWindowTabbingModeDisallowed];
-      [sWindow setSharingType:NSWindowSharingReadOnly];
-      [sWindow setAnimationBehavior:NSWindowAnimationBehaviorNone];
-      [sWindow setLevel:NSScreenSaverWindowLevel];
-      [sWindow setCanBecomeVisibleWithoutLogin:YES];
-      [sWindow setCollectionBehavior:(NSWindowCollectionBehaviorCanJoinAllSpaces |
-                                      NSWindowCollectionBehaviorFullScreenAuxiliary |
-                                      NSWindowCollectionBehaviorStationary |
-                                      NSWindowCollectionBehaviorIgnoresCycle)];
-      sView = [[VibepolloPenHoverView alloc] initWithFrame:rect];
-      sView.distanceStep = -1;
-      [sWindow setContentView:sView];
-      [sView release];
-      [sWindow setAlphaValue:1.0];
-      [sWindow orderFrontRegardless];
-    }
-
-    const CGFloat primaryH = CGDisplayBounds(CGMainDisplayID()).size.height;
-    const NSPoint origin = NSMakePoint(cg_x - kWinSize * 0.5, (primaryH - cg_y) - kWinSize * 0.5);
-    if (!NSEqualPoints(sWindow.frame.origin, origin)) {
-      [sWindow setFrameOrigin:origin];
-    }
-
-    const BOOL wantEraser = eraser ? YES : NO;
-    if (sView.distanceStep != distance_step || sView.eraserMode != wantEraser) {
-      sView.distanceStep = distance_step;
-      sView.eraserMode = wantEraser;
-      [sView setNeedsDisplay:YES];
-    }
-    if (sWindow.alphaValue < 1.0) {
-      [sWindow setAlphaValue:1.0];
-    }
-    if (!sWindow.visible) {
-      [sWindow orderFrontRegardless];
-    }
-  }
-
-  void schedule_pen_hover_apply() {
-    if (NSThread.isMainThread) {
-      apply_pen_hover_on_main();
-      return;
-    }
-    dispatch_async(dispatch_get_main_queue(), ^{
-      @autoreleasepool {
-        apply_pen_hover_on_main();
-      }
-    });
-    CFRunLoopWakeUp(CFRunLoopGetMain());
-  }
-}  // namespace
-
-extern "C" void macos_pen_hover_cursor_show(double cg_x, double cg_y, float distance_norm, bool eraser) {
-  const int step = distance_norm <= 0.0005f ? 0 : std::clamp<int>(static_cast<int>(std::lround(distance_norm * 8.0f)), 1, 8);
-  bool need_schedule = false;
-  {
-    auto &st = pen_hover_state();
-    std::lock_guard lock(st.mutex);
-    st.visible = true;
-    st.cg_x = cg_x;
-    st.cg_y = cg_y;
-    st.distance_step = step;
-    st.eraser = eraser;
-    if (!st.dispatch_pending) {
-      st.dispatch_pending = true;
-      need_schedule = true;
-    }
-  }
-  if (need_schedule) {
-    schedule_pen_hover_apply();
-  }
-}
-
-extern "C" void macos_pen_hover_cursor_hide(void) {
-  bool need_schedule = false;
-  {
-    auto &st = pen_hover_state();
-    std::lock_guard lock(st.mutex);
-    if (!st.visible && !st.dispatch_pending) {
-      return;
-    }
-    st.visible = false;
-    if (!st.dispatch_pending) {
-      st.dispatch_pending = true;
-      need_schedule = true;
-    }
-  }
-  if (need_schedule) {
-    schedule_pen_hover_apply();
-  }
-}
 
 namespace {
   struct local_pointer_monitor_state_t {

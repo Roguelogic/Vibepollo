@@ -152,12 +152,13 @@ namespace platf::macos_display_policy {
   }
 
   display_identity_t offset_display_identity(const std::uint32_t base_product_id, const std::uint32_t base_serial, const std::uint32_t offset) {
-    const std::uint32_t next_product = base_product_id + offset;
+    // Preserve product_id so is_own_display() (vendor + product match) still recognizes
+    // recovery-offset virtual displays; macOS keys per-display preferences by serial_number.
     std::uint32_t next_serial = base_serial + offset;
     if (next_serial == 0) {
       next_serial = 1;
     }
-    return {next_product, next_serial};
+    return {base_product_id, next_serial};
   }
 
   bool display_rect_t::approximately_equal(const display_rect_t &other, const double tolerance) const {

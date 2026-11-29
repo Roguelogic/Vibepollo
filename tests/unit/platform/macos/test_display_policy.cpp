@@ -421,16 +421,17 @@ TEST(MacosVirtualDisplayBootstrap, OnlyTriggersAbove3200x1800Envelope) {
   EXPECT_EQ(portrait5k->height % 2, 0);
 }
 
-TEST(MacosDisplayIdentityOffset, BumpsProductAndSerialWithoutHittingZero) {
+TEST(MacosDisplayIdentityOffset, BumpsSerialWhilePreservingProductId) {
   const auto base = offset_display_identity(0x0001u, 0x0001u, 0u);
   EXPECT_EQ(base.product_id, 0x0001u);
   EXPECT_EQ(base.serial_number, 0x0001u);
 
   const auto bumped = offset_display_identity(0x0001u, 0x0001u, 2u);
-  EXPECT_EQ(bumped.product_id, 0x0003u);
+  EXPECT_EQ(bumped.product_id, 0x0001u);
   EXPECT_EQ(bumped.serial_number, 0x0003u);
 
   const auto wrapped = offset_display_identity(0x0001u, 0xFFFFFFFFu, 1u);
+  EXPECT_EQ(wrapped.product_id, 0x0001u);
   EXPECT_EQ(wrapped.serial_number, 1u);
 }
 

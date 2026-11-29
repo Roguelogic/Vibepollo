@@ -32,12 +32,7 @@ namespace platf {
     bool began_posted {};
     bool in_momentum {};
     bool momentum_first_tick {};
-    bool cancelled_momentum {};
-    bool trackpad_continuous_mode {true};
-    int discrete_wheel_streak {};
     int sample_count {};
-    bool peel_used_x {};
-    bool peel_used_y {};
     double target_x {};
     double target_y {};
     std::int64_t emitted_x {};
@@ -62,7 +57,6 @@ namespace platf {
     std::chrono::steady_clock::time_point last_event {};
     std::chrono::steady_clock::time_point last_x_event {};
     std::chrono::steady_clock::time_point last_y_event {};
-    std::chrono::steady_clock::time_point next_drag_tick {};
     std::chrono::steady_clock::time_point mom_start_time {};
     std::chrono::steady_clock::time_point next_mom_tick {};
 
@@ -85,17 +79,10 @@ namespace platf {
       mom_emitted_y = 0.0;
     }
 
-    void begin_gesture(
-      const std::chrono::steady_clock::time_point now,
-      const bool was_in_momentum,
-      const bool same_dir_continuation
-    ) noexcept {
+    void begin_gesture(const bool same_dir_continuation) noexcept {
       in_gesture = true;
       began_posted = false;
-      cancelled_momentum = was_in_momentum && !same_dir_continuation;
       sample_count = 0;
-      peel_used_x = false;
-      peel_used_y = false;
       target_x = 0.0;
       target_y = 0.0;
       emitted_x = 0;
@@ -107,7 +94,6 @@ namespace platf {
       clear_velocity();
       last_x_event = {};
       last_y_event = {};
-      next_drag_tick = now;
     }
   };
 
@@ -127,6 +113,8 @@ namespace platf {
   struct cursor_restore_bridge_t {
     std::mutex mutex;
     macos_input_t *owner {};
+    std::atomic<bool> cursor_suppressed {false};
+    std::mutex visibility_apply_mutex;
   };
 
   struct display_geometry_t {
@@ -136,25 +124,23 @@ namespace platf {
   };
 
   struct macos_input_t {
+    // Display geometry cache (task_pool worker only)
     CGDirectDisplayID configured_display {};
-    std::mutex display_mutex;
     CGDirectDisplayID display {};
     CGRect displayBounds {};
     CGFloat displayScaling {};
     CGFloat displayBoundsWidth {};
     std::uint64_t displayGeneration {UINT64_MAX};
 
-    std::mutex source_mutex;
+    // CoreGraphics event sources (initialized before scroll_thread starts)
     CGEventSourceRef source {};
-
-    // Keyboard state
-    std::mutex keyboard_mutex;
     CGEventSourceRef keyboard_source {};
+
+    // Keyboard state (task_pool worker; kb_flags read atomically by scroll_thread)
     std::atomic<CGEventFlags> kb_flags {0};
     std::chrono::steady_clock::time_point capslock_down_time {};
 
-    // Mouse state
-    std::mutex mouse_mutex;
+    // Mouse state (task_pool worker only)
     CGEventRef mouse_event {};
     std::chrono::steady_clock::time_point last_mouse_warp {};
     double scrollwheel_scaling {DEFAULT_SCROLLWHEEL_SCALING};
@@ -164,19 +150,21 @@ namespace platf {
     std::chrono::steady_clock::time_point last_mouse_down_time[5] {};
     util::point_t last_mouse_down_pos[5] {};
 
-    // Continuous trackpad scroll, 120Hz momentum & cursor visibility state
+    // Continuous scroll & inertia state (shared between task_pool and scroll_thread;
+    // never held across CGEventPost)
     std::mutex scroll_mutex;
     std::condition_variable scroll_cv;
     std::thread scroll_thread;
     scroll_engine_state_t scroll {};
+
+    // Cursor visibility state (decoupled from scroll_mutex so AppKit main thread never
+    // contends with scroll inertia)
+    std::mutex cursor_mutex;
     cursor_visibility_state_t cursor {};
-    std::mutex cursor_visibility_apply_mutex;
     std::shared_ptr<cursor_restore_bridge_t> cursor_restore_bridge {};
 
-    // Client-recognized hardware trackpad pinch/rotate state
-    std::mutex gesture_emitter_mutex;
+    // Client-recognized hardware trackpad pinch/rotate state (task_pool worker only)
     macos_input_policy::trackpad_gesture_emitter_t trackpad_gesture_emitter {};
-    std::mutex gesture_dispatch_mutex;
     cf_ref_t<CGEventRef> reusable_gesture_event {};
 
     // Active Apple Pencil tip contact guard: prevents stray mouse/trackpad moves
@@ -192,9 +180,9 @@ namespace platf {
   CGPoint clamp_point_to_bounds(const CGPoint &point, const CGRect &bounds) noexcept;
   CGRect target_display_bounds(macos_input_t *macos_input, const CGPoint &point);
   CGPoint stream_location(macos_input_t *macos_input, const touch_port_t &touch_port, float x, float y);
-  void suppress_cursor_for_touch_or_pen(macos_input_t *macos_input, bool keep_pen_reticle);
-  void sync_sc_cursor_visibility(macos_input_t *macos_input);
-  void show_pen_hover_reticle(macos_input_t *macos_input, const CGPoint &location, float distance_norm, bool eraser);
+  void suppress_cursor_for_touch(macos_input_t *macos_input);
+  bool restore_cursor_from_touch(macos_input_t *macos_input, const CGPoint *warp_location = nullptr);
+  void sync_sc_cursor_visibility(const std::shared_ptr<cursor_restore_bridge_t> &bridge);
   util::point_t consume_trackpad_cursor_loc(input_t &input);
   void flush_pending_cursor_restore_for_trackpad(macos_input_t *macos_input);
 

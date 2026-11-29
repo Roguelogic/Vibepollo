@@ -322,7 +322,7 @@ namespace platf::macos_virtual_display {
         add_mode(base_size.width, base_size.height);
         add_mode(geom.pixel_width, geom.pixel_height);
         add_mode(geom.mode_width, geom.mode_height);
-        constexpr double scale_factors[] = {1.25, 1.50, 1.75, 2.15, 2.25, 2.3888889, 2.50, 2.6875, 3.00};
+        constexpr double scale_factors[] = {1.25, 1.50, 1.75, 2.25, 2.50, 3.00};
         for (const double factor : scale_factors) {
           const unsigned int lw = detail::round_even(base_size.pixel_width / factor);
           const unsigned int lh = detail::round_even(static_cast<double>(lw) * base_size.pixel_height / base_size.pixel_width);
@@ -708,6 +708,7 @@ namespace platf::macos_virtual_display {
 
         struct create_attempt_t {
           std::unique_ptr<virtual_display_t> display;
+          bool settings_rejected = false;
           bool poisoned_identity = false;
         };
 
@@ -735,13 +736,15 @@ namespace platf::macos_virtual_display {
             BOOST_LOG(warning) << "Virtual display: macOS removed the virtual display"sv;
           };
 
-          auto candidate = std::make_unique<virtual_display_t>();
-          candidate->display = [[display_class alloc] initWithDescriptor:descriptor];
-          if (!candidate->display) {
+          // Keep the probe lightweight: only wrap in virtual_display_t once online so failed
+          // candidates don't trigger ~virtual_display_t()'s mode-restore wait.
+          CGVirtualDisplay *vd = [[display_class alloc] initWithDescriptor:descriptor];
+          if (!vd) {
             BOOST_LOG(error) << "Virtual display: macOS refused to create it (serial "sv << ident.serial_number << ')';
             return attempt;
           }
 
+          CGDirectDisplayID created_id = kCGNullDirectDisplay;
           if (use_bootstrap && bootstrap_size) {
             const auto boot_geom = compute_scale_geometry(
               bootstrap_size->width,
@@ -751,7 +754,7 @@ namespace platf::macos_virtual_display {
               configured_scale
             );
             if (!apply_virtual_display_settings(
-                  candidate->display,
+                  vd,
                   bootstrap_size->width,
                   bootstrap_size->height,
                   max_pixel_width,
@@ -761,28 +764,31 @@ namespace platf::macos_virtual_display {
                   boot_geom
                 )) {
               BOOST_LOG(warning) << "Virtual display: bootstrap mode "sv << bootstrap_size->width << 'x' << bootstrap_size->height << " rejected"sv;
+              attempt.settings_rejected = true;
               return attempt;
             }
-            candidate->id = candidate->display.displayID;
-            if (!wait_until([id = candidate->id]() {
-                  return is_active(id);
+            created_id = vd.displayID;
+            if (!wait_until([created_id]() {
+                  return is_active(created_id);
                 },
                             online_timeout)) {
               attempt.poisoned_identity = true;
               return attempt;
             }
-            if (!apply_virtual_display_settings(candidate->display, width, height, max_pixel_width, max_pixel_height, refresh, make_hdr, geom)) {
+            if (!apply_virtual_display_settings(vd, width, height, max_pixel_width, max_pixel_height, refresh, make_hdr, geom)) {
               BOOST_LOG(error) << "Virtual display: macOS rejected promoted mode "sv << geom.mode_width << 'x' << geom.mode_height << '@' << refresh << "Hz"sv;
+              attempt.settings_rejected = true;
               return attempt;
             }
           } else {
-            if (!apply_virtual_display_settings(candidate->display, width, height, max_pixel_width, max_pixel_height, refresh, make_hdr, geom)) {
+            if (!apply_virtual_display_settings(vd, width, height, max_pixel_width, max_pixel_height, refresh, make_hdr, geom)) {
               BOOST_LOG(error) << "Virtual display: macOS rejected "sv << geom.mode_width << 'x' << geom.mode_height << '@' << refresh << "Hz"sv;
+              attempt.settings_rejected = true;
               return attempt;
             }
-            candidate->id = candidate->display.displayID;
-            if (!wait_until([id = candidate->id]() {
-                  return is_active(id);
+            created_id = vd.displayID;
+            if (!wait_until([created_id]() {
+                  return is_active(created_id);
                 },
                             online_timeout)) {
               attempt.poisoned_identity = true;
@@ -790,21 +796,23 @@ namespace platf::macos_virtual_display {
             }
           }
 
+          auto candidate = std::make_unique<virtual_display_t>();
+          candidate->display = vd;
+          candidate->id = created_id;
           attempt.display = std::move(candidate);
           return attempt;
         };
 
         std::unique_ptr<virtual_display_t> result;
-        constexpr unsigned int max_identity_probes = 3;
+        constexpr unsigned int max_identity_probes = 2;
         for (unsigned int probe = 0; probe < max_identity_probes; ++probe) {
           const unsigned int total_offset = base_offset + probe;
           const auto ident = macos_display_policy::offset_display_identity(product_id, serial, total_offset);
-          const auto timeout = (probe + 1 == max_identity_probes) ? 5000ms : 3000ms;
 
-          auto attempt = try_create_once(ident, false, timeout);
-          if (!attempt.display && bootstrap_size) {
+          auto attempt = try_create_once(ident, false, 3000ms);
+          if (!attempt.display && attempt.settings_rejected && bootstrap_size) {
             BOOST_LOG(warning) << "Virtual display: direct creation for "sv << width << 'x' << height
-                               << " failed; retrying via conservative bootstrap "sv
+                               << " rejected; retrying via conservative bootstrap "sv
                                << bootstrap_size->width << 'x' << bootstrap_size->height;
             attempt = try_create_once(ident, true, 3000ms);
           }
@@ -815,16 +823,15 @@ namespace platf::macos_virtual_display {
               identity_offsets[serial] = total_offset;
               BOOST_LOG(warning) << "Virtual display: recovered from poisoned macOS display identity for serial "sv
                                  << serial << " using offset +"sv << total_offset
-                                 << " (product "sv << ident.product_id << ", serial "sv << ident.serial_number << ')';
+                                 << " (serial "sv << ident.serial_number << ')';
             }
             break;
           }
-          if (!attempt.poisoned_identity) {
+          if (!attempt.poisoned_identity || probe + 1 >= max_identity_probes) {
             break;
           }
-          BOOST_LOG(warning) << "Virtual display: identity (product "sv << ident.product_id
-                             << ", serial "sv << ident.serial_number
-                             << ") never came online; probing fresh identity"sv;
+          BOOST_LOG(warning) << "Virtual display: identity (serial "sv << ident.serial_number
+                             << ") never came online; probing fresh serial"sv;
         }
 
         if (!result) {

@@ -11,6 +11,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 
 // platform includes
@@ -510,6 +511,7 @@ namespace platf {
       bool delivered = false;
       bool scale_reinit = false;
       bool source_mismatch = false;
+      bool wrong_source_budget_exhausted = false;
       macos_display_policy::display_rect_t mismatched_rect {};
       macos_display_policy::display_rect_t expected_rect {};
       macos_display_policy::capture_source_check_t source_check {1500ms};
@@ -538,6 +540,19 @@ namespace platf {
       static macos_display_policy::attempt_budget_t budget {10, 60s};
       std::lock_guard lock {mutex};
       return budget.try_spend(std::chrono::steady_clock::now());
+    }
+
+    /**
+     * @brief Bounds wrong-source SCStream reattaches per display across capture reinits.
+     * @details Persists across av_display_t recreations so a persistently mismatched display
+     *          does not reattach in an infinite loop.
+     */
+    bool try_spend_wrong_source_reattach(const CGDirectDisplayID display_id) {
+      static std::mutex mutex;
+      static std::unordered_map<CGDirectDisplayID, macos_display_policy::attempt_budget_t> budgets;
+      std::lock_guard lock {mutex};
+      auto [it, _] = budgets.try_emplace(display_id, 3, 60s);
+      return it->second.try_spend(std::chrono::steady_clock::now());
     }
 
     std::pair<std::size_t, std::size_t> mode_pixels(const CGDirectDisplayID display_id) {
@@ -572,15 +587,8 @@ namespace platf {
     double headroom = 1.0;  ///< The display's EDR headroom, while hdr.
     std::pair<std::size_t, std::size_t> captured_pixels;  ///< The display's mode when capture was set up.
     std::atomic<bool> lock_cpu_pixels {false};
-    std::atomic<bool> need_bootstrap_sample {true};
-    std::atomic<int> wrong_source_reattaches {0};
-    std::mutex latest_sample_mutex;
-    CMSampleBufferRef latest_sample = nullptr;
 
     ~av_display_t() override {
-      if (latest_sample) {
-        CFRelease(latest_sample);
-      }
       [av_capture release];
     }
 
@@ -684,9 +692,8 @@ namespace platf {
 
         // Verify at ~4 Hz that ScreenCaptureKit is still delivering this display's bounds rather
         // than silently delivering another display after sleep or virtual display recreation.
-        constexpr int max_wrong_source_reattaches = 3;
         const auto now = std::chrono::steady_clock::now();
-        if (wrong_source_reattaches.load(std::memory_order_relaxed) < max_wrong_source_reattaches &&
+        if (!state->wrong_source_budget_exhausted &&
             (state->last_source_check == std::chrono::steady_clock::time_point {} ||
              now - state->last_source_check >= 250ms)) {
           state->last_source_check = now;
@@ -704,23 +711,19 @@ namespace platf {
                 bounds.size.height
               };
               if (state->source_check.mismatched(frame_rect, expected_rect, now)) {
-                state->stopped = true;
-                state->source_mismatch = true;
-                state->mismatched_rect = frame_rect;
-                state->expected_rect = expected_rect;
-                return false;
+                if (try_spend_wrong_source_reattach(display_id)) {
+                  state->stopped = true;
+                  state->source_mismatch = true;
+                  state->mismatched_rect = frame_rect;
+                  state->expected_rect = expected_rect;
+                  return false;
+                }
+                state->wrong_source_budget_exhausted = true;
+                BOOST_LOG(warning) << "Capture of display "sv << display_id
+                                   << " exceeded wrong-source reattach budget (3/min); keeping current capture"sv;
               }
             }
           }
-        }
-
-        if (need_bootstrap_sample.load(std::memory_order_relaxed) &&
-            need_bootstrap_sample.exchange(false, std::memory_order_relaxed)) {
-          std::lock_guard sample_lock {latest_sample_mutex};
-          if (latest_sample) {
-            CFRelease(latest_sample);
-          }
-          latest_sample = (CMSampleBufferRef) CFRetain(sampleBuffer);
         }
 
         std::shared_ptr<img_t> img_out;
@@ -815,14 +818,13 @@ namespace platf {
         return capture_e::reinit;
       }
       if (state->source_mismatch) {
-        const int count = wrong_source_reattaches.fetch_add(1, std::memory_order_relaxed) + 1;
         BOOST_LOG(warning) << "Capture of display "sv << display_id << " delivered frames from ("sv
                            << state->mismatched_rect.x << ',' << state->mismatched_rect.y << ' '
                            << state->mismatched_rect.width << 'x' << state->mismatched_rect.height
                            << ") instead of expected ("sv
                            << state->expected_rect.x << ',' << state->expected_rect.y << ' '
                            << state->expected_rect.width << 'x' << state->expected_rect.height
-                           << "); reattaching capture ("sv << count << "/3)"sv;
+                           << "); reattaching capture"sv;
         return restart_status();
       }
       if (!state->stopped) {
@@ -926,31 +928,6 @@ namespace platf {
         CFRelease(synthetic);
         return 0;
       }
-      {
-        CMSampleBufferRef cached = nullptr;
-        {
-          std::lock_guard sample_lock {latest_sample_mutex};
-          if (latest_sample) {
-            CVImageBufferRef pb = CMSampleBufferGetImageBuffer(latest_sample);
-            if (pb &&
-                CVPixelBufferGetPixelFormatType(pb) == av_capture.pixelFormat &&
-                (int) CVPixelBufferGetWidth(pb) == av_capture.frameWidth &&
-                (int) CVPixelBufferGetHeight(pb) == av_capture.frameHeight) {
-              cached = latest_sample;
-              latest_sample = nullptr;
-            } else {
-              CFRelease(latest_sample);
-              latest_sample = nullptr;
-            }
-          }
-        }
-        if (cached) {
-          populate_captured_img(static_cast<av_img_t *>(img), cached, lock_cpu);
-          CFRelease(cached);
-          return 0;
-        }
-        need_bootstrap_sample.store(true, std::memory_order_relaxed);
-      }
 
       auto state = std::make_shared<capture_state_t>();
       FrameCallbackBlock on_frame = [^bool(CMSampleBufferRef sampleBuffer) {
@@ -976,37 +953,10 @@ namespace platf {
 
       // A display that's asleep sends nothing: fail, so the client gets an error instead of a
       // connection that hangs forever. The capture can also end by itself without an image.
-      const int64_t wait_ns = platf::is_loginwindow_session() ? (600LL * NSEC_PER_MSEC) : (3LL * NSEC_PER_SEC);
-      dispatch_semaphore_wait(signal, dispatch_time(DISPATCH_TIME_NOW, wait_ns));
+      dispatch_semaphore_wait(signal, dispatch_time(DISPATCH_TIME_NOW, 3LL * NSEC_PER_SEC));
       std::lock_guard lock {state->mutex};
       state->stopped = true;
       if (!state->delivered) {
-        if (platf::is_loginwindow_session()) {
-          // Immediately after WindowServer boots into LoginWindow, an idle headless display may not
-          // have emitted its first SCStream surface yet; synthesize one IOSurface-backed frame so
-          // startup encoder probing completes in < 1s instead of delaying port binding by ~20s.
-          video::config_t synth_cfg {};
-          synth_cfg.width = std::max(1, av_capture.frameWidth);
-          synth_cfg.height = std::max(1, av_capture.frameHeight);
-          synth_cfg.framerate = 60;
-          auto fallback = platf::black_display(synth_cfg);
-          if (fallback) {
-            if (lock_cpu) {
-              (void) fallback->make_avcodec_encode_device(pix_fmt_e::yuv420p);
-            } else {
-              const pix_fmt_e fmt = (av_capture.pixelFormat == kCVPixelFormatType_444YpCbCr10BiPlanarFullRange) ?
-                                      pix_fmt_e::yuv444p16 :
-                                      (av_capture.pixelFormat == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange ?
-                                         pix_fmt_e::p010 :
-                                         pix_fmt_e::nv12);
-              (void) fallback->make_vt_encode_device(fmt, av_capture.pixelFormat == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange ||
-                                                        av_capture.pixelFormat == kCVPixelFormatType_444YpCbCr10BiPlanarFullRange);
-            }
-            if (fallback->dummy_img(img) == 0) {
-              return 0;
-            }
-          }
-        }
         BOOST_LOG(error) << "Display "sv << display_id << " sent no image within 3 seconds"sv;
         return 1;
       }
@@ -1165,9 +1115,6 @@ namespace platf {
 
     auto display = std::make_shared<av_display_t>();
     display->lock_cpu_pixels.store(hwdevice_type == platf::mem_type_e::system, std::memory_order_relaxed);
-    // create_dummy_sample() handles synthetic black bootstrap frames for both hardware and
-    // software paths; never pin the first captured SCStream IOSurface in latest_sample.
-    display->need_bootstrap_sample.store(false, std::memory_order_relaxed);
 
     // Default to main display
     display->display_id = CGMainDisplayID();
@@ -1215,9 +1162,11 @@ namespace platf {
 
     // AVCaptureScreenInput delivers no frames from virtual displays, nor HDR; ScreenCaptureKit does.
     if (remote_monitor || macos_virtual_display::active_display_id() == display->display_id || display->hdr || hwdevice_type == platf::mem_type_e::videotoolbox) {
+      const bool loginwindow = platf::is_loginwindow_session();
       const bool coreaudio_blocked = av_audio_policy::shared_coreaudio_guard().has_blocked_calls();
+      const bool has_cg_stream = cg_stream_api_t::get().available();
       SCVideo *capture = nil;
-      if (!coreaudio_blocked || !cg_stream_api_t::get().available()) {
+      if ((!loginwindow && !coreaudio_blocked) || !has_cg_stream) {
         capture = [[SCVideo alloc] initWithDisplay:display->display_id frameRate:config.framerate];
       }
       if (capture) {
@@ -1234,8 +1183,10 @@ namespace platf {
           capture.keepaliveInterval = CMTimeMakeWithSeconds(1.0 / minimum_fps, 1000000);
         }
         display->av_capture = capture;
-      } else if (cg_stream_api_t::get().available()) {
-        if (coreaudio_blocked) {
+      } else if (has_cg_stream) {
+        if (loginwindow) {
+          BOOST_LOG(info) << "LoginWindow session detected; using CGDisplayStream capture for display "sv << display->display_id;
+        } else if (coreaudio_blocked) {
           BOOST_LOG(warning) << "CoreAudio is unresponsive; skipping ScreenCaptureKit for display "sv << display->display_id
                              << " and falling back to CGDisplayStream capture"sv;
         } else {

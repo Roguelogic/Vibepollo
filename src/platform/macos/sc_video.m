@@ -349,8 +349,7 @@ bool macos_sc_sample_screen_rect(CMSampleBufferRef sample_buffer, double *x, dou
     }
     dispatch_semaphore_signal(found);
   }];
-  const int64_t wait_ns = (geteuid() == 0) ? (1 * NSEC_PER_SEC) : (5 * NSEC_PER_SEC);
-  if (dispatch_semaphore_wait(found, dispatch_time(DISPATCH_TIME_NOW, wait_ns)) != 0 || display == nil) {
+  if (dispatch_semaphore_wait(found, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)) != 0 || display == nil) {
     return nil;
   }
 

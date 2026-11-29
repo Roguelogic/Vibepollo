@@ -48,30 +48,16 @@ namespace platf {
       touch_release();
       abort_continuous_scroll_gesture_without_momentum(macos_input);
       cancel_scroll_momentum(macos_input);
-      std::vector<macos_input_policy::trackpad_gesture_packet_t> cancel_pkts;
-      {
-        std::lock_guard lock(macos_input->gesture_emitter_mutex);
-        cancel_pkts = macos_input->trackpad_gesture_emitter.cancel_all();
-      }
+      const auto cancel_pkts = macos_input->trackpad_gesture_emitter.cancel_all();
       CGPoint cancel_loc {};
-      std::uint64_t disarm_token = 0;
       {
-        std::lock_guard lock(macos_input->scroll_mutex);
-        auto &c = macos_input->cursor;
-        cancel_loc = CGPointMake(c.last_cursor_loc.x, c.last_cursor_loc.y);
-        c.touch_suppressed = false;
-        disarm_token = c.local_pointer_monitor_token;
-        c.local_pointer_monitor_token = 0;
-        c.trackpad_scroll_needs_warp = false;
+        std::lock_guard lock(macos_input->cursor_mutex);
+        cancel_loc = CGPointMake(macos_input->cursor.last_cursor_loc.x, macos_input->cursor.last_cursor_loc.y);
       }
-      if (disarm_token != 0) {
-        disarm_local_pointer_monitor(disarm_token);
-      }
+      restore_cursor_from_touch(macos_input);
       if (!cancel_pkts.empty()) {
         post_trackpad_gesture_packets(macos_input, cancel_loc, cancel_pkts);
       }
-      macos_pen_hover_cursor_hide();
-      sync_sc_cursor_visibility(macos_input);
     }
 
     void pen_update(const touch_port_t &touch_port, const pen_input_t &pen);
@@ -225,8 +211,7 @@ namespace platf {
             true,
             pen->pressureOrDistance,
             pen->pressure_invalid,
-            pen->eventType == LI_TOUCH_EVENT_BUTTON_ONLY,
-            pen->tilt
+            pen->eventType == LI_TOUCH_EVENT_BUTTON_ONLY
           );
         } else {
           pressure = pen_pressure_sanitizer.last_pressure();
@@ -244,29 +229,16 @@ namespace platf {
 
       if (sync_cursor) {
         const auto now_sync = std::chrono::steady_clock::now();
-        bool show_cursor = false;
-        std::uint64_t disarm_token = 0;
         {
-          std::lock_guard lock(macos_input->scroll_mutex);
+          std::lock_guard lock(macos_input->cursor_mutex);
           auto &c = macos_input->cursor;
           c.last_cursor_loc = {location.x, location.y};
           c.has_cursor_loc = true;
           c.last_cursor_update = now_sync;
           c.saved_trackpad_cursor = location;
           c.has_saved_trackpad_cursor = true;
-          if (c.touch_suppressed) {
-            c.touch_suppressed = false;
-            disarm_token = c.local_pointer_monitor_token;
-            c.local_pointer_monitor_token = 0;
-            show_cursor = true;
-          }
         }
-        if (disarm_token != 0) {
-          disarm_local_pointer_monitor(disarm_token);
-        }
-        if (show_cursor) {
-          sync_sc_cursor_visibility(macos_input);
-        }
+        restore_cursor_from_touch(macos_input);
       }
       last_location = location;
       have_location = true;
@@ -313,9 +285,7 @@ namespace platf {
     }
 
     void pen_release() {
-      macos_pen_hover_cursor_hide();
       pen_squeeze_primary_down = false;
-      pen_draw_saw_air_hover = false;
       pen_draw_air_hover_during_contact = 0;
       pen_pressure_sanitizer.end_stroke();
       if (!pen_in_proximity) {
@@ -360,7 +330,6 @@ namespace platf {
       }
       pen_hover_active = false;
       pen_hover_primary_down = false;
-      macos_pen_hover_cursor_hide();
       if (pen_in_proximity &&
           !pen_down[PEN_TIP] && !pen_down[PEN_PRIMARY] && !pen_down[PEN_SECONDARY] && !pen_down[PEN_TERTIARY]) {
         post_proximity(false);
@@ -385,7 +354,7 @@ namespace platf {
     }
 
     void begin_pen_scroll_contact(const CGPoint &location, const std::chrono::steady_clock::time_point now) {
-      suppress_cursor_for_touch_or_pen(macos_input, false);
+      suppress_cursor_for_touch(macos_input);
       pen_caught_momentum = (current_scroll_momentum_speed(macos_input) >= 90.0);
       cancel_scroll_momentum(macos_input);
       pen_scroll_mode_ = contact_mode_e::undecided;
@@ -416,7 +385,6 @@ namespace platf {
       } else if (pen_scroll_mode_ == contact_mode_e::undecided &&
                  std::hypot(location.x - pen_start.x, location.y - pen_start.y) > PEN_SLOP) {
         const bool drag_intent = (pen.penButtons & LI_PEN_BUTTON_PRIMARY) != 0 || (now - pen_down_time) >= PEN_DRAG_HOLD;
-        macos_pen_hover_cursor_hide();
         if (drag_intent) {
           pen_scroll_mode_ = contact_mode_e::dragging;
           set_pen_tip_down(true);
@@ -439,7 +407,6 @@ namespace platf {
       pen_caught_momentum = false;
       pen_air_hover_during_contact = 0;
       set_pen_tip_down(false);
-      macos_pen_hover_cursor_hide();
 
       if (prev_mode == contact_mode_e::dragging) {
         if (!have_location || location.x != last_location.x || location.y != last_location.y) {
@@ -450,35 +417,29 @@ namespace platf {
         finish_continuous_scroll_gesture(macos_input);
       } else if (prev_mode == contact_mode_e::undecided) {
         if ((pen.penButtons & LI_PEN_BUTTON_PRIMARY) != 0 || held) {
-          touch_right_click(start, false);
+          touch_right_click(start);
         } else if (!was_catching_momentum) {
-          touch_click(start, false);
+          touch_click(start);
         }
       }
     }
 
     void pen_scroll_mode_update(const touch_port_t &touch_port, const pen_input_t &pen);
 
-    void touch_right_click(const CGPoint &location, const bool keep_pen_reticle = false) {
-      suppress_cursor_for_touch_or_pen(macos_input, keep_pen_reticle);
-      if (keep_pen_reticle) {
-        macos_pen_hover_cursor_show(location.x, location.y, 0.0f, false);
-      }
+    void touch_right_click(const CGPoint &location) {
+      suppress_cursor_for_touch(macos_input);
       post_mouse_event(kCGEventRightMouseDown, kCGMouseButtonRight, location, 1);
       post_mouse_event(kCGEventRightMouseUp, kCGMouseButtonRight, location, 1);
     }
 
-    void touch_click(const CGPoint &location, const bool keep_pen_reticle = false) {
+    void touch_click(const CGPoint &location) {
       const auto now = std::chrono::steady_clock::now();
       const bool near = std::hypot(location.x - last_tap.x, location.y - last_tap.y) <= MULTICLICK_DISTANCE;
       tap_count = (now - last_tap_time < MULTICLICK_DELAY_MS && near) ? tap_count + 1 : 1;
       last_tap = location;
       last_tap_time = now;
 
-      suppress_cursor_for_touch_or_pen(macos_input, keep_pen_reticle);
-      if (keep_pen_reticle) {
-        macos_pen_hover_cursor_show(location.x, location.y, 0.0f, false);
-      }
+      suppress_cursor_for_touch(macos_input);
       post_mouse_event(kCGEventLeftMouseDown, kCGMouseButtonLeft, location, tap_count);
       post_mouse_event(kCGEventLeftMouseUp, kCGMouseButtonLeft, location, tap_count);
     }
@@ -547,7 +508,6 @@ namespace platf {
     input::voidlink::roll_probe_t pen_roll_probe {};
     bool pen_eraser_latched {};
     bool pen_squeeze_primary_down {};
-    bool pen_draw_saw_air_hover {};
     int pen_draw_air_hover_during_contact {};
     std::chrono::steady_clock::time_point pen_draw_last_contact_time {};
     std::chrono::steady_clock::time_point pen_draw_last_up_time {};
@@ -607,12 +567,7 @@ namespace platf {
           return;
         }
 
-        show_pen_hover_reticle(
-          macos_input,
-          location,
-          std::max(0.0f, pen.pressureOrDistance),
-          pen.toolType == LI_TOOL_TYPE_ERASER
-        );
+        restore_cursor_from_touch(macos_input);
         ensure_pen_proximity(pen.toolType);
         const bool first_hover = !pen_hover_active;
         const bool changed = first_hover ||
@@ -636,7 +591,7 @@ namespace platf {
         note_pen_activity_for_palm_rejection(now, pen_scroll_mode_ != contact_mode_e::idle);
         const bool primary_now = (pen.penButtons & LI_PEN_BUTTON_PRIMARY) != 0;
         if (pen_hover_active && pen_scroll_mode_ == contact_mode_e::idle && primary_now && !pen_hover_primary_down) {
-          touch_right_click(last_hover_location, true);
+          touch_right_click(last_hover_location);
         }
         pen_hover_primary_down = primary_now;
         return;
@@ -742,9 +697,6 @@ namespace platf {
           (now - pen_draw_last_up_time) < 25ms) {
         return;
       }
-      if (pen.pressureOrDistance > 0.0005f) {
-        pen_draw_saw_air_hover = true;
-      }
     } else if (pen.eventType == LI_TOUCH_EVENT_DOWN || pen.eventType == LI_TOUCH_EVENT_MOVE) {
       pen_draw_air_hover_during_contact = 0;
       pen_draw_last_contact_time = now;
@@ -762,6 +714,9 @@ namespace platf {
     const auto location = clamp_to_display(stream_location(macos_input, touch_port, pen.x * touch_port.width, pen.y * touch_port.height));
     const std::uint8_t effective_tool =
       (pen.toolType == LI_TOOL_TYPE_ERASER || pen_eraser_latched) ? LI_TOOL_TYPE_ERASER : pen.toolType;
+
+    // Keep SCStream's native macOS/app brush cursor visible during Drawing Tablet mode.
+    restore_cursor_from_touch(macos_input);
 
     const int pointer = effective_tool == LI_TOOL_TYPE_ERASER ? POINTER_ERASER : POINTER_PEN;
     if (pen_in_proximity && pointer != pen_pointer) {
@@ -784,17 +739,6 @@ namespace platf {
       if (pen_down[i]) {
         held = i;
       }
-    }
-
-    if (pen.eventType == LI_TOUCH_EVENT_UP && !pen_draw_saw_air_hover) {
-      suppress_cursor_for_touch_or_pen(macos_input, false);
-    } else {
-      show_pen_hover_reticle(
-        macos_input,
-        location,
-        pen.eventType == LI_TOUCH_EVENT_HOVER ? pen.pressureOrDistance : 0.0f,
-        effective_tool == LI_TOOL_TYPE_ERASER
-      );
     }
 
     if (pen.eventType == LI_TOUCH_EVENT_HOVER) {
@@ -841,7 +785,7 @@ namespace platf {
     if (!use_pen_draw_mode()) {
       if (btn.eventType == input::voidlink::pencil_double_tap ||
           btn.eventType == input::voidlink::pencil_squeeze_begin) {
-        touch_right_click(location, pen_hover_active);
+        touch_right_click(location);
       }
       return;
     }
@@ -850,9 +794,6 @@ namespace platf {
       pen_eraser_latched = !pen_eraser_latched;
       if (!pen_down[PEN_TIP]) {
         ensure_pen_proximity(pen_eraser_latched ? LI_TOOL_TYPE_ERASER : LI_TOOL_TYPE_PEN);
-        if (pen_in_proximity && (pen_hover_active || pen_draw_saw_air_hover)) {
-          show_pen_hover_reticle(macos_input, location, 0.05f, pen_eraser_latched);
-        }
       }
       return;
     }
@@ -928,7 +869,7 @@ namespace platf {
 
     switch (touch.eventType) {
       case LI_TOUCH_EVENT_DOWN: {
-        suppress_cursor_for_touch_or_pen(macos_input, false);
+        suppress_cursor_for_touch(macos_input);
         const bool was_fast_mom = (current_scroll_momentum_speed(macos_input) >= 90.0);
         cancel_scroll_momentum(macos_input);
         const bool was_empty = touch_points.empty();
@@ -1007,7 +948,7 @@ namespace platf {
         if (two_finger_tap_candidate) {
           two_finger_tap_candidate = false;
           if (now - two_finger_down_time < LONG_PRESS) {
-            touch_right_click(start, false);
+            touch_right_click(start);
             touch_mode_ = contact_mode_e::idle;
           }
         }
@@ -1022,9 +963,9 @@ namespace platf {
           touch_mode_ = contact_mode_e::idle;
         } else if (single_undecided) {
           if (held) {
-            touch_right_click(start, false);
+            touch_right_click(start);
           } else if (!touch_caught_momentum) {
-            touch_click(start, false);
+            touch_click(start);
           }
           touch_mode_ = contact_mode_e::idle;
         }

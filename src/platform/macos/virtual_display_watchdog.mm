@@ -172,7 +172,7 @@ namespace platf::macos_virtual_display {
         if (std::chrono::steady_clock::now() >= deadline) {
           return false;
         }
-        std::this_thread::sleep_for(5ms);
+        std::this_thread::sleep_for(20ms);
       }
       return true;
     }

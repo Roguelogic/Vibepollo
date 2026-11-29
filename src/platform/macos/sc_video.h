@@ -13,12 +13,6 @@ extern "C" {
 /// Dynamically shows or hides the composited macOS cursor across active ScreenCaptureKit streams.
 void macos_sc_set_cursor_visible(bool visible);
 
-/// Updates and shows the Windows-Ink-style stylus hover reticle at Quartz global coordinates (x, y).
-void macos_pen_hover_cursor_show(double cg_x, double cg_y, float distance_norm, bool eraser);
-
-/// Hides the stylus hover reticle immediately.
-void macos_pen_hover_cursor_hide(void);
-
 /// Extracts SCStreamFrameInfoScreenRect (in global display points) from a ScreenCaptureKit sample buffer.
 bool macos_sc_sample_screen_rect(CMSampleBufferRef sample_buffer, double *x, double *y, double *width, double *height);
 #ifdef __cplusplus

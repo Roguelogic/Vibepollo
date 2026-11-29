@@ -854,8 +854,6 @@ namespace stream {
       std::atomic<std::int64_t> wire_frame_index {-1};
       /// Frames abandoned by a socket send failure; adaptive pacing treats a rise as loss.
       std::atomic<std::uint64_t> video_send_failures {0};
-      /// Monotonic steady_clock ns of the latest network/FEC recovery or loss hazard.
-      std::atomic<std::int64_t> last_fec_hazard_ns {0};
       std::chrono::steady_clock::time_point start_time {std::chrono::steady_clock::now()};
     } stats;
 
@@ -1828,25 +1826,11 @@ namespace stream {
       }
     });
 
-    auto mark_fec_hazard = [](session_t *session) {
-      if (session) {
-        session->stats.last_fec_hazard_ns.store(
-          std::chrono::steady_clock::now().time_since_epoch().count(),
-          std::memory_order_relaxed
-        );
-      }
-    };
-
     // Client to host SS_FRAME_FEC_STATUS: one report per FEC block that needed
     // recovery or was dropped. (Host to client, the same number is Set RGB LED.)
-    server->map(pacing::fec_status_packet_type, [mark_fec_hazard](session_t *session, const std::string_view &payload) {
+    server->map(pacing::fec_status_packet_type, [](session_t *session, const std::string_view &payload) {
       const auto last_sent = last_sent_frame(session);
       const auto report = session->video.fec_reports.record(payload, last_sent);
-      if (report && report->block.kind != pacing::fec_block_t::kind_e::clean) {
-        // Even a single lost data packet recovered seamlessly by parity elevates Adaptive FEC
-        // immediately to full configured protection before any visible frame loss can occur.
-        mark_fec_hazard(session);
-      }
       if (report && report->first_unrecoverable_for_frame) {
         // Sunshine clients send SS_FRAME_FEC_STATUS instead of IDX_LOSS_STATS; record distinct
         // unrecoverable frames regardless of whether host_adaptive_pacing is enabled.
@@ -1922,9 +1906,6 @@ namespace stream {
       auto lastGoodFrame = *last_good_frame;
 
       saturating_add_relaxed(session->stats.client_reported_losses, static_cast<std::int64_t>(count));
-      if (count > 0) {
-        mark_fec_hazard(session);
-      }
 
       BOOST_LOG(verbose)
         << "type [IDX_LOSS_STATS]"sv << std::endl
@@ -1939,9 +1920,6 @@ namespace stream {
       BOOST_LOG(debug) << "type [IDX_REQUEST_IDR_FRAME]"sv;
 
       saturating_add_relaxed(session->stats.idr_requests, 1u);
-      if (session->stats.frames_sent.load(std::memory_order_relaxed) > 30) {
-        mark_fec_hazard(session);
-      }
       // Every PyroWave frame is intra-coded; the next frame already recovers.
       if (session->config.monitor.videoFormat == pyrowave::protocol::BITSTREAM_FORMAT) {
         return;
@@ -1966,7 +1944,6 @@ namespace stream {
       }
 
       saturating_add_relaxed(session->stats.invalidate_ref_count, 1u);
-      mark_fec_hazard(session);
 
       BOOST_LOG(debug)
         << "type [IDX_INVALIDATE_REF_FRAMES]"sv << std::endl
@@ -2561,7 +2538,6 @@ namespace stream {
       std::uint64_t cached_link_bps = 0;
       std::uint64_t cached_interface_id = 0;
       std::string cached_link_alias = "unavailable";
-      std::uint64_t last_seen_send_failures = 0;
     };
     std::unordered_map<session_t *, wire_timeline_state_t> wire_timeline_by_session;
     // Persistent scratch buffer for RTP packet header interleaving so 120-144Hz streams do not
@@ -2670,24 +2646,6 @@ namespace stream {
       // may also protect detail, bounded by unused bitrate and FEC block capacity.
       const bool pyrowave_session = session->config.monitor.videoFormat == pyrowave::protocol::BITSTREAM_FORMAT;
       auto fecPercentage = pyrowave_session ? 0 : config::stream.fec_percentage;
-      const auto send_failures_now = session->stats.video_send_failures.load(std::memory_order_relaxed);
-      if (send_failures_now != wire_timeline_state.last_seen_send_failures) {
-        wire_timeline_state.last_seen_send_failures = send_failures_now;
-        session->stats.last_fec_hazard_ns.store(packet_pop_timestamp.time_since_epoch().count(), std::memory_order_relaxed);
-      }
-      if (!pyrowave_session) {
-        const auto now_ns = packet_pop_timestamp.time_since_epoch().count();
-        const auto start_ns = session->stats.start_time.time_since_epoch().count();
-        const auto hazard_ns = session->stats.last_fec_hazard_ns.load(std::memory_order_relaxed);
-        const auto clean_hazard_ns = hazard_ns > 0 ? std::optional<std::int64_t> {now_ns - hazard_ns} : std::nullopt;
-        fecPercentage = pacing::adaptive_fec_percentage(
-          fecPercentage,
-          packet->is_idr(),
-          total_shards,
-          now_ns - start_ns,
-          clean_hazard_ns
-        );
-      }
       session->stats.wire_frame_index.store(packet->frame_index(), std::memory_order_relaxed);
 
       const std::size_t critical_shards = pyrowave_session && packet->pyrowave_critical_bytes ?
@@ -2715,9 +2673,8 @@ namespace stream {
       std::array<std::string_view, MAX_FEC_BLOCKS> fec_blocks;
       std::array<int, MAX_FEC_BLOCKS> fec_block_percentages {};
       std::size_t fec_blocks_needed = 0;
-      // The client asks for at least 2 parity shards; keep >=2 parity shards whenever FEC is active
-      // so isolated 1-2 packet Wi-Fi blips are still 100% recovered even in 5% Adaptive FEC mode.
-      const std::size_t min_parity_shards = (pyrowave_session || fecPercentage > 0) ?
+      // The client asks for at least 2 parity shards; PyroWave's critical block always has them.
+      const std::size_t min_parity_shards = pyrowave_session ?
                                               std::max<std::size_t>(2, std::size_t(std::max(session->config.minRequiredFecPackets, 0))) :
                                               std::size_t(std::max(session->config.minRequiredFecPackets, 0));
 

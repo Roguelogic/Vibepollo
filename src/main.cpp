@@ -1396,10 +1396,5 @@ int main(int argc, char *argv[]) {
   session_history_shutdown_guard.disable();
 
   shutdown_phase_state.set(shutdown_phase::phase_e::main_cleanup_return);
-#ifdef __APPLE__
-  if (lifetime::desired_exit_code == 0) {
-    platf::mark_clean_shutdown();
-  }
-#endif
   return lifetime::desired_exit_code;
 }

@@ -14,6 +14,7 @@
 #include <cstdlib>
 #include <ctime>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -22,6 +23,7 @@
 #include <ApplicationServices/ApplicationServices.h>
 #include <Carbon/Carbon.h>
 #include <CoreFoundation/CoreFoundation.h>
+#include <dispatch/dispatch.h>
 #include <IOKit/hidsystem/IOLLEvent.h>
 #include <libproc.h>
 
@@ -66,7 +68,6 @@ namespace platf {
     display_geometry_t current_display_geometry(macos_input_t *macos_input) {
       const CGDirectDisplayID display = macos_virtual_display::active_display_id().value_or(macos_input->configured_display);
       const std::uint64_t gen = macos_virtual_display::display_state_generation();
-      std::lock_guard lock(macos_input->display_mutex);
       if (display != macos_input->display || gen != macos_input->displayGeneration || macos_input->displayScaling <= 0 || macos_input->displayBoundsWidth <= 0) {
         const CGRect bounds = CGDisplayBounds(display);
         macos_input->display = display;
@@ -140,9 +141,139 @@ namespace platf {
       return should_use_system_password_input(false, true, false, owner_path);
     }
 
+    struct symbolic_hotkey_t {
+      CGKeyCode keycode {};
+      CGEventFlags modifiers {};
+    };
+
+    std::optional<symbolic_hotkey_t> read_input_source_symbolic_hotkey() noexcept {
+      const cf_ref_t<CFPropertyListRef> dict_raw {
+        CFPreferencesCopyAppValue(CFSTR("AppleSymbolicHotKeys"), CFSTR("com.apple.symbolichotkeys"))
+      };
+      if (!dict_raw || CFGetTypeID(dict_raw.get()) != CFDictionaryGetTypeID()) {
+        return std::nullopt;
+      }
+      auto *dict = static_cast<CFDictionaryRef>(dict_raw.get());
+      // 60 = "Select the previous input source", 61 = "Select next source in Input menu"
+      for (const CFStringRef key : {CFSTR("60"), CFSTR("61")}) {
+        const auto *entry = static_cast<CFDictionaryRef>(CFDictionaryGetValue(dict, key));
+        if (!entry || CFGetTypeID(entry) != CFDictionaryGetTypeID()) {
+          continue;
+        }
+        const auto *enabled = static_cast<CFBooleanRef>(CFDictionaryGetValue(entry, CFSTR("enabled")));
+        if (!enabled || CFGetTypeID(enabled) != CFBooleanGetTypeID() || !CFBooleanGetValue(enabled)) {
+          continue;
+        }
+        const auto *value = static_cast<CFDictionaryRef>(CFDictionaryGetValue(entry, CFSTR("value")));
+        if (!value || CFGetTypeID(value) != CFDictionaryGetTypeID()) {
+          continue;
+        }
+        const auto *params = static_cast<CFArrayRef>(CFDictionaryGetValue(value, CFSTR("parameters")));
+        if (!params || CFGetTypeID(params) != CFArrayGetTypeID() || CFArrayGetCount(params) < 3) {
+          continue;
+        }
+        int64_t vk = -1;
+        int64_t mods = 0;
+        const auto *vk_num = static_cast<CFNumberRef>(CFArrayGetValueAtIndex(params, 1));
+        const auto *mods_num = static_cast<CFNumberRef>(CFArrayGetValueAtIndex(params, 2));
+        if (vk_num && mods_num &&
+            CFGetTypeID(vk_num) == CFNumberGetTypeID() &&
+            CFGetTypeID(mods_num) == CFNumberGetTypeID() &&
+            CFNumberGetValue(vk_num, kCFNumberSInt64Type, &vk) &&
+            CFNumberGetValue(mods_num, kCFNumberSInt64Type, &mods) &&
+            vk >= 0 && vk < 0xFF) {
+          return symbolic_hotkey_t {static_cast<CGKeyCode>(vk), static_cast<CGEventFlags>(mods)};
+        }
+      }
+      return std::nullopt;
+    }
+
+    bool macos_caps_lock_switches_input_source() noexcept {
+      // Respect macOS's native "Use the Caps Lock key to switch to and from ABC" setting.
+      if (const cf_ref_t<CFPropertyListRef> pref {
+            CFPreferencesCopyAppValue(CFSTR("TISRomanSwitchState"), kCFPreferencesAnyApplication)
+          }) {
+        if (CFGetTypeID(pref.get()) == CFBooleanGetTypeID() && !CFBooleanGetValue(static_cast<CFBooleanRef>(pref.get()))) {
+          return false;
+        }
+        if (CFGetTypeID(pref.get()) == CFNumberGetTypeID()) {
+          int val = 1;
+          if (CFNumberGetValue(static_cast<CFNumberRef>(pref.get()), kCFNumberIntType, &val) && val == 0) {
+            return false;
+          }
+        }
+      }
+
+      // Only intercept CapsLock when at least 2 selectable keyboard sources are configured
+      // (so single-layout English hosts keep standard CapsLock behavior).
+      const cf_ref_t<CFPropertyListRef> enabled_raw {
+        CFPreferencesCopyAppValue(CFSTR("AppleEnabledInputSources"), CFSTR("com.apple.HIToolbox"))
+      };
+      if (!enabled_raw || CFGetTypeID(enabled_raw.get()) != CFArrayGetTypeID()) {
+        return false;
+      }
+      auto *enabled = static_cast<CFArrayRef>(enabled_raw.get());
+      int keyboard_sources = 0;
+      const CFIndex count = CFArrayGetCount(enabled);
+      for (CFIndex i = 0; i < count; ++i) {
+        const auto *item = static_cast<CFDictionaryRef>(CFArrayGetValueAtIndex(enabled, i));
+        if (!item || CFGetTypeID(item) != CFDictionaryGetTypeID()) {
+          continue;
+        }
+        const auto *kind = static_cast<CFStringRef>(CFDictionaryGetValue(item, CFSTR("InputSourceKind")));
+        if (kind && CFGetTypeID(kind) == CFStringGetTypeID() &&
+            (CFEqual(kind, CFSTR("Keyboard Layout")) || CFEqual(kind, CFSTR("Input Mode")))) {
+          if (++keyboard_sources >= 2) {
+            return true;
+          }
+        }
+      }
+      return false;
+    }
+
+    void cycle_input_source_via_tis() noexcept {
+      dispatch_async(dispatch_get_main_queue(), ^{
+        const cf_ref_t<CFMutableDictionaryRef> filter {
+          CFDictionaryCreateMutable(kCFAllocatorDefault, 2, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks)
+        };
+        if (!filter) {
+          return;
+        }
+        CFDictionarySetValue(filter.get(), kTISPropertyInputSourceCategory, kTISCategoryKeyboardInputSource);
+        CFDictionarySetValue(filter.get(), kTISPropertyInputSourceIsSelectCapable, kCFBooleanTrue);
+        const cf_ref_t<CFArrayRef> sources {TISCreateInputSourceList(filter.get(), false)};
+        if (!sources || CFArrayGetCount(sources.get()) < 2) {
+          return;
+        }
+        const CFIndex count = CFArrayGetCount(sources.get());
+        const cf_ref_t<TISInputSourceRef> current {TISCopyCurrentKeyboardInputSource()};
+        auto *current_id = current ? static_cast<CFStringRef>(TISGetInputSourceProperty(current.get(), kTISPropertyInputSourceID)) : nullptr;
+        CFIndex idx = -1;
+        for (CFIndex i = 0; i < count; ++i) {
+          auto *src = static_cast<TISInputSourceRef>(const_cast<void *>(CFArrayGetValueAtIndex(sources.get(), i)));
+          auto *src_id = static_cast<CFStringRef>(TISGetInputSourceProperty(src, kTISPropertyInputSourceID));
+          if (current_id && src_id && CFEqual(current_id, src_id)) {
+            idx = i;
+            break;
+          }
+        }
+        auto *next = static_cast<TISInputSourceRef>(const_cast<void *>(CFArrayGetValueAtIndex(sources.get(), (idx + 1) % count)));
+        if (next) {
+          TISSelectInputSource(next);
+        }
+      });
+    }
+
     void toggle_input_source(macos_input_t *macos_input) {
+      // Prefer macOS's own configured Input Source Symbolic Hotkey (60/61) so WindowServer
+      // binds the frontmost CJKV text input client cleanly without colliding with unbound Ctrl+Space.
+      const auto hotkey = read_input_source_symbolic_hotkey();
+      if (!hotkey) {
+        cycle_input_source_via_tis();
+        return;
+      }
+
       const CGEventFlags saved_flags = macos_input->kb_flags.load(std::memory_order_relaxed);
-      const CGEventFlags ctrl_flags = kCGEventFlagMaskControl | NX_DEVICELCTLKEYMASK;
       const auto post_key = [&](const CGKeyCode vk, const bool down, const CGEventFlags flags) noexcept {
         if (const CGEventRef ev = CGEventCreateKeyboardEvent(macos_input->keyboard_source, vk, down)) {
           CGEventSetFlags(ev, flags);
@@ -151,10 +282,33 @@ namespace platf {
           CFRelease(ev);
         }
       };
-      post_key(kVK_Control, true, ctrl_flags);
-      post_key(kVK_Space, true, ctrl_flags);
-      post_key(kVK_Space, false, ctrl_flags);
-      post_key(kVK_Control, false, saved_flags);
+
+      struct mod_key_t {
+        CGEventFlags mask;
+        CGEventFlags device_mask;
+        CGKeyCode vk;
+      };
+      constexpr mod_key_t kModKeys[] = {
+        {kCGEventFlagMaskControl, NX_DEVICELCTLKEYMASK, kVK_Control},
+        {kCGEventFlagMaskAlternate, NX_DEVICELALTKEYMASK, kVK_Option},
+        {kCGEventFlagMaskShift, NX_DEVICELSHIFTKEYMASK, kVK_Shift},
+        {kCGEventFlagMaskCommand, NX_DEVICELCMDKEYMASK, kVK_Command},
+      };
+
+      CGEventFlags active_flags = 0;
+      std::vector<CGKeyCode> pressed_mods;
+      for (const auto &m : kModKeys) {
+        if ((hotkey->modifiers & m.mask) != 0) {
+          active_flags |= m.mask | m.device_mask;
+          post_key(m.vk, true, active_flags);
+          pressed_mods.push_back(m.vk);
+        }
+      }
+      post_key(hotkey->keycode, true, active_flags);
+      post_key(hotkey->keycode, false, active_flags);
+      for (auto it = pressed_mods.rbegin(); it != pressed_mods.rend(); ++it) {
+        post_key(*it, false, saved_flags);
+      }
     }
 
     CGPoint raw_system_cursor_point(macos_input_t *macos_input) {
@@ -164,7 +318,7 @@ namespace platf {
         CFRelease(snapshot_event);
         return current;
       }
-      std::lock_guard lock(macos_input->scroll_mutex);
+      std::lock_guard lock(macos_input->cursor_mutex);
       return CGPointMake(macos_input->cursor.last_cursor_loc.x, macos_input->cursor.last_cursor_loc.y);
     }
 
@@ -194,27 +348,23 @@ namespace platf {
         if (!owner) {
           return;
         }
-        {
-          std::lock_guard scroll_lock(owner->scroll_mutex);
-          auto &c = owner->cursor;
-          if (c.touch_suppressed && c.local_pointer_monitor_token == fired_token) {
-            c.touch_suppressed = false;
-            c.local_pointer_monitor_token = 0;
-            c.trackpad_scroll_needs_warp = false;
-            c.last_cursor_loc = {cg_x, cg_y};
-            c.has_cursor_loc = true;
-            c.last_cursor_update = std::chrono::steady_clock::now();
-            c.saved_trackpad_cursor = CGPointMake(cg_x, cg_y);
-            c.has_saved_trackpad_cursor = true;
-            restored = true;
-          }
-        }
-        if (restored) {
-          sync_sc_cursor_visibility(owner);
+        std::lock_guard cursor_lock(owner->cursor_mutex);
+        auto &c = owner->cursor;
+        if (c.touch_suppressed && c.local_pointer_monitor_token == fired_token) {
+          c.touch_suppressed = false;
+          c.local_pointer_monitor_token = 0;
+          c.trackpad_scroll_needs_warp = false;
+          c.last_cursor_loc = {cg_x, cg_y};
+          c.has_cursor_loc = true;
+          c.last_cursor_update = std::chrono::steady_clock::now();
+          c.saved_trackpad_cursor = CGPointMake(cg_x, cg_y);
+          c.has_saved_trackpad_cursor = true;
+          bridge->cursor_suppressed.store(false, std::memory_order_release);
+          restored = true;
         }
       }
       if (restored) {
-        macos_pen_hover_cursor_hide();
+        sync_sc_cursor_visibility(bridge);
         BOOST_LOG(debug) << "Restored stream cursor after local macOS pointer activity"sv;
       }
     }
@@ -243,8 +393,7 @@ namespace platf {
             s.has_momentum_anchor = true;
           }
           const double dist = std::hypot(raw_location.x - s.momentum_anchor.x, raw_location.y - s.momentum_anchor.y);
-          const bool should_cancel = s.trackpad_continuous_mode ? (elapsed_mom >= 35ms || dist > 4.0) : (dist >= 3.0);
-          if (should_cancel) {
+          if (elapsed_mom >= 35ms || dist > 4.0) {
             lock.unlock();
             cancel_scroll_momentum(macos_input);
           }
@@ -255,10 +404,8 @@ namespace platf {
       const CGPoint location = clamp_point_to_bounds(CGPointMake(raw_location.x, raw_location.y), display_bounds);
       const auto now = std::chrono::steady_clock::now();
 
-      bool show_cursor = false;
-      std::uint64_t disarm_token = 0;
       {
-        std::lock_guard lock(macos_input->scroll_mutex);
+        std::lock_guard lock(macos_input->cursor_mutex);
         auto &c = macos_input->cursor;
         c.saved_trackpad_cursor = location;
         c.has_saved_trackpad_cursor = true;
@@ -266,53 +413,32 @@ namespace platf {
         c.last_cursor_loc = {location.x, location.y};
         c.has_cursor_loc = true;
         c.last_cursor_update = now;
-        if (c.touch_suppressed) {
-          c.touch_suppressed = false;
-          disarm_token = c.local_pointer_monitor_token;
-          c.local_pointer_monitor_token = 0;
-          show_cursor = true;
-        }
       }
-      if (disarm_token != 0) {
-        disarm_local_pointer_monitor(disarm_token);
+      const bool restored_cursor = restore_cursor_from_touch(macos_input, &location);
+
+      const auto event = macos_input->mouse_event;
+      if (!event) {
+        return;
       }
-      if (show_cursor) {
-        CGWarpMouseCursorPosition(location);
-        CGAssociateMouseAndMouseCursorPosition(true);
-        macos_pen_hover_cursor_hide();
-        sync_sc_cursor_visibility(macos_input);
-      }
+      CGEventSetType(event, type);
+      CGEventSetLocation(event, location);
+      CGEventSetIntegerValueField(event, kCGMouseEventButtonNumber, button);
+      CGEventSetIntegerValueField(event, kCGMouseEventClickState, click_count);
 
-      bool do_move_warp = false;
-      {
-        std::lock_guard mouse_lock(macos_input->mouse_mutex);
-        const auto event = macos_input->mouse_event;
-        if (!event) {
-          return;
-        }
-        CGEventSetType(event, type);
-        CGEventSetLocation(event, location);
-        CGEventSetIntegerValueField(event, kCGMouseEventButtonNumber, button);
-        CGEventSetIntegerValueField(event, kCGMouseEventClickState, click_count);
+      const double deltaX = raw_location.x - previous_location.x;
+      const double deltaY = raw_location.y - previous_location.y;
+      CGEventSetDoubleValueField(event, kCGMouseEventDeltaX, deltaX);
+      CGEventSetDoubleValueField(event, kCGMouseEventDeltaY, deltaY);
+      CGEventSetIntegerValueField(event, kCGMouseEventSubtype, kCGEventMouseSubtypeDefault);
 
-        const double deltaX = raw_location.x - previous_location.x;
-        const double deltaY = raw_location.y - previous_location.y;
-        CGEventSetDoubleValueField(event, kCGMouseEventDeltaX, deltaX);
-        CGEventSetDoubleValueField(event, kCGMouseEventDeltaY, deltaY);
-        CGEventSetIntegerValueField(event, kCGMouseEventSubtype, kCGEventMouseSubtypeDefault);
+      CGEventSetFlags(event, macos_input->kb_flags.load(std::memory_order_relaxed));
+      CGEventSetTimestamp(event, clock_gettime_nsec_np(CLOCK_UPTIME_RAW));
+      CGEventPost(kCGHIDEventTap, event);
 
-        CGEventSetFlags(event, macos_input->kb_flags.load(std::memory_order_relaxed));
-        CGEventSetTimestamp(event, clock_gettime_nsec_np(CLOCK_UPTIME_RAW));
-        CGEventPost(kCGHIDEventTap, event);
-
-        if (!show_cursor && type == kCGEventMouseMoved &&
-            (macos_input->last_mouse_warp.time_since_epoch().count() == 0 ||
-             (now - macos_input->last_mouse_warp) >= 1500us)) {
-          macos_input->last_mouse_warp = now;
-          do_move_warp = true;
-        }
-      }
-      if (do_move_warp) {
+      if (!restored_cursor && type == kCGEventMouseMoved &&
+          (macos_input->last_mouse_warp.time_since_epoch().count() == 0 ||
+           (now - macos_input->last_mouse_warp) >= 1500us)) {
+        macos_input->last_mouse_warp = now;
         CGWarpMouseCursorPosition(location);
         CGAssociateMouseAndMouseCursorPosition(true);
       }
@@ -320,7 +446,6 @@ namespace platf {
 
     inline std::pair<CGMouseButton, CGEventType> active_mouse_move_state(input_t &input) {
       const auto macos_input = static_cast<macos_input_t *>(input.get());
-      std::lock_guard mouse_lock(macos_input->mouse_mutex);
       if (macos_input->mouse_down[0]) {
         return {kCGMouseButtonLeft, kCGEventLeftMouseDragged};
       }
@@ -368,7 +493,6 @@ namespace platf {
   }
 
   void ensure_event_sources(macos_input_t *macos_input) {
-    std::lock_guard lock(macos_input->source_mutex);
     if (!macos_input->source) {
       macos_input->source = CGEventSourceCreate(kCGEventSourceStateHIDSystemState);
       if (macos_input->source) {
@@ -391,7 +515,6 @@ namespace platf {
     (void) flags;
     auto *macos_input = static_cast<macos_input_t *>(input.get());
     ensure_event_sources(macos_input);
-    std::lock_guard kb_lock(macos_input->keyboard_mutex);
     const bool secure_password_input = is_system_password_input_active();
 
     if (modcode == 0xFF || modcode == 0x15) {
@@ -402,12 +525,17 @@ namespace platf {
     }
 
     CGEventFlags current_flags = macos_input->kb_flags.load(std::memory_order_relaxed);
-    if (modcode == 0x14 && (current_flags & kCGEventFlagMaskShift) == 0 && !secure_password_input) {
+    if (modcode == 0x14 &&
+        (current_flags & kCGEventFlagMaskShift) == 0 &&
+        !secure_password_input &&
+        macos_caps_lock_switches_input_source()) {
       const auto now = std::chrono::steady_clock::now();
       if (!release) {
         macos_input->capslock_down_time = now;
         toggle_input_source(macos_input);
       } else {
+        // iPadOS hardware-latched CapsLock emits only key-down on odd presses and only key-up
+        // (>350ms later) on even presses; normal quick taps (<350ms) ignore key-up.
         if (macos_input->capslock_down_time.time_since_epoch().count() != 0 &&
             (now - macos_input->capslock_down_time) > 350ms) {
           toggle_input_source(macos_input);
@@ -476,7 +604,6 @@ namespace platf {
     }
     auto *macos_input = static_cast<macos_input_t *>(input.get());
     ensure_event_sources(macos_input);
-    std::lock_guard kb_lock(macos_input->keyboard_mutex);
 
     const cf_ref_t<CFStringRef> cf_str(CFStringCreateWithBytes(
       kCFAllocatorDefault,
@@ -533,7 +660,7 @@ namespace platf {
     const auto now = std::chrono::steady_clock::now();
     util::point_t fallback {};
     {
-      std::lock_guard lock(macos_input->scroll_mutex);
+      std::lock_guard lock(macos_input->cursor_mutex);
       const auto &c = macos_input->cursor;
       fallback = c.last_cursor_loc;
       if (c.has_cursor_loc &&
@@ -545,7 +672,7 @@ namespace platf {
     if (const auto snapshot_event = CGEventCreate(macos_input->source)) {
       const auto current = CGEventGetLocation(snapshot_event);
       CFRelease(snapshot_event);
-      std::lock_guard lock(macos_input->scroll_mutex);
+      std::lock_guard lock(macos_input->cursor_mutex);
       macos_input->cursor.last_cursor_loc = {current.x, current.y};
       macos_input->cursor.has_cursor_loc = true;
       macos_input->cursor.last_cursor_update = now;
@@ -554,82 +681,104 @@ namespace platf {
     return fallback;
   }
 
-  void sync_sc_cursor_visibility(macos_input_t *macos_input) {
-    if (!macos_input) {
+  void sync_sc_cursor_visibility(const std::shared_ptr<cursor_restore_bridge_t> &bridge) {
+    if (!bridge) {
       return;
     }
-    std::lock_guard apply_lock(macos_input->cursor_visibility_apply_mutex);
-    bool visible = true;
-    {
-      std::lock_guard lock(macos_input->scroll_mutex);
-      visible = !macos_input->cursor.touch_suppressed;
-    }
+    std::lock_guard apply_lock(bridge->visibility_apply_mutex);
+    const bool visible = !bridge->cursor_suppressed.load(std::memory_order_acquire);
     macos_sc_set_cursor_visible(visible);
   }
 
-  // Snapshots `saved_trackpad_cursor` once on transition from visible mouse mode and hides
-  // the standard arrow cursor on SCStream while touch or Apple Pencil is active.
-  void suppress_cursor_for_touch_or_pen(macos_input_t *macos_input, const bool keep_pen_reticle) {
-    bool need_snapshot = false;
+  bool restore_cursor_from_touch(macos_input_t *macos_input, const CGPoint *warp_location) {
+    if (!macos_input || !macos_input->cursor_restore_bridge ||
+        !macos_input->cursor_restore_bridge->cursor_suppressed.load(std::memory_order_acquire)) {
+      return false;
+    }
+    auto bridge = macos_input->cursor_restore_bridge;
+    std::uint64_t disarm_token = 0;
+    bool restored = false;
     {
-      std::lock_guard lock(macos_input->scroll_mutex);
+      std::lock_guard lock(macos_input->cursor_mutex);
+      auto &c = macos_input->cursor;
+      if (c.touch_suppressed) {
+        c.touch_suppressed = false;
+        c.trackpad_scroll_needs_warp = false;
+        disarm_token = c.local_pointer_monitor_token;
+        c.local_pointer_monitor_token = 0;
+        bridge->cursor_suppressed.store(false, std::memory_order_release);
+        restored = true;
+      }
+    }
+    if (!restored) {
+      return false;
+    }
+    if (disarm_token != 0) {
+      disarm_local_pointer_monitor(disarm_token);
+    }
+    if (warp_location) {
+      CGWarpMouseCursorPosition(*warp_location);
+      CGAssociateMouseAndMouseCursorPosition(true);
+    }
+    sync_sc_cursor_visibility(bridge);
+    return true;
+  }
+
+  // Snapshots `saved_trackpad_cursor` once on transition from visible mouse mode and hides
+  // the standard arrow cursor on SCStream while direct finger/scroll touch is active.
+  void suppress_cursor_for_touch(macos_input_t *macos_input) {
+    if (!macos_input || !macos_input->cursor_restore_bridge) {
+      return;
+    }
+    auto bridge = macos_input->cursor_restore_bridge;
+    if (bridge->cursor_suppressed.load(std::memory_order_acquire)) {
+      std::lock_guard lock(macos_input->cursor_mutex);
+      macos_input->cursor.trackpad_scroll_needs_warp = true;
+      return;
+    }
+
+    const CGPoint current_sys = raw_system_cursor_point(macos_input);
+    std::uint64_t arm_token = 0;
+    {
+      std::lock_guard lock(macos_input->cursor_mutex);
       auto &c = macos_input->cursor;
       c.trackpad_scroll_needs_warp = true;
-      need_snapshot = !c.touch_suppressed;
-    }
-    std::uint64_t arm_token = 0;
-    std::shared_ptr<cursor_restore_bridge_t> bridge;
-    if (need_snapshot) {
-      const CGPoint current_sys = raw_system_cursor_point(macos_input);
-      std::lock_guard lock(macos_input->scroll_mutex);
-      auto &c = macos_input->cursor;
       if (!c.touch_suppressed) {
         c.saved_trackpad_cursor = current_sys;
         c.has_saved_trackpad_cursor = true;
         c.touch_suppressed = true;
         arm_token = next_local_pointer_monitor_token();
         c.local_pointer_monitor_token = arm_token;
-        bridge = macos_input->cursor_restore_bridge;
+        bridge->cursor_suppressed.store(true, std::memory_order_release);
       }
     }
-    sync_sc_cursor_visibility(macos_input);
-    if (!keep_pen_reticle) {
-      macos_pen_hover_cursor_hide();
+    if (arm_token == 0) {
+      return;
     }
-    if (arm_token != 0 && bridge) {
-      std::weak_ptr<cursor_restore_bridge_t> weak_bridge = bridge;
-      arm_local_pointer_monitor(
-        arm_token,
-        [weak_bridge](const std::uint64_t fired_token, const double cg_x, const double cg_y) {
-          restore_cursor_from_local_pointer(weak_bridge, fired_token, cg_x, cg_y);
-        }
-      );
-      bool still_matches = false;
-      {
-        std::lock_guard lock(macos_input->scroll_mutex);
-        still_matches = macos_input->cursor.touch_suppressed &&
-                        macos_input->cursor.local_pointer_monitor_token == arm_token;
-      }
-      if (!still_matches) {
-        disarm_local_pointer_monitor(arm_token);
-      }
-    }
-  }
+    sync_sc_cursor_visibility(bridge);
 
-  void show_pen_hover_reticle(
-    macos_input_t *macos_input,
-    const CGPoint &location,
-    const float distance_norm,
-    const bool eraser
-  ) {
-    suppress_cursor_for_touch_or_pen(macos_input, true);
-    macos_pen_hover_cursor_show(location.x, location.y, distance_norm, eraser);
+    std::weak_ptr<cursor_restore_bridge_t> weak_bridge = bridge;
+    arm_local_pointer_monitor(
+      arm_token,
+      [weak_bridge](const std::uint64_t fired_token, const double cg_x, const double cg_y) {
+        restore_cursor_from_local_pointer(weak_bridge, fired_token, cg_x, cg_y);
+      }
+    );
+    bool still_matches = false;
+    {
+      std::lock_guard lock(macos_input->cursor_mutex);
+      still_matches = macos_input->cursor.touch_suppressed &&
+                      macos_input->cursor.local_pointer_monitor_token == arm_token;
+    }
+    if (!still_matches) {
+      disarm_local_pointer_monitor(arm_token);
+    }
   }
 
   util::point_t consume_trackpad_cursor_loc(input_t &input) {
     const auto macos_input = static_cast<macos_input_t *>(input.get());
     {
-      std::lock_guard lock(macos_input->scroll_mutex);
+      std::lock_guard lock(macos_input->cursor_mutex);
       auto &c = macos_input->cursor;
       c.trackpad_scroll_needs_warp = false;
       if (c.touch_suppressed && c.has_saved_trackpad_cursor) {
@@ -640,10 +789,14 @@ namespace platf {
   }
 
   void flush_pending_cursor_restore_for_trackpad(macos_input_t *macos_input) {
+    if (!macos_input || !macos_input->cursor_restore_bridge ||
+        !macos_input->cursor_restore_bridge->cursor_suppressed.load(std::memory_order_acquire)) {
+      return;
+    }
     bool do_warp = false;
     CGPoint restore_pt {};
     {
-      std::lock_guard lock(macos_input->scroll_mutex);
+      std::lock_guard lock(macos_input->cursor_mutex);
       auto &c = macos_input->cursor;
       if (c.touch_suppressed && c.trackpad_scroll_needs_warp && c.has_saved_trackpad_cursor) {
         c.trackpad_scroll_needs_warp = false;
@@ -722,23 +875,19 @@ namespace platf {
 
     const auto now = std::chrono::steady_clock::now();
     const auto mouse_position = consume_trackpad_cursor_loc(input);
-    int clicks = 1;
-    {
-      std::lock_guard mouse_lock(macos_input->mouse_mutex);
-      macos_input->mouse_down[slot] = !release;
-      if (!release) {
-        const bool within_delay = macos_input->last_mouse_down_time[slot].time_since_epoch().count() != 0 &&
-                                  (now - macos_input->last_mouse_down_time[slot]) < MULTICLICK_DELAY_MS;
-        const bool near = std::hypot(
-                            mouse_position.x - macos_input->last_mouse_down_pos[slot].x,
-                            mouse_position.y - macos_input->last_mouse_down_pos[slot].y
-                          ) <= 8.0;
-        macos_input->mouse_click_count[slot] = (within_delay && near) ? (macos_input->mouse_click_count[slot] + 1) : 1;
-        macos_input->last_mouse_down_time[slot] = now;
-        macos_input->last_mouse_down_pos[slot] = mouse_position;
-      }
-      clicks = std::max(1, macos_input->mouse_click_count[slot]);
+    macos_input->mouse_down[slot] = !release;
+    if (!release) {
+      const bool within_delay = macos_input->last_mouse_down_time[slot].time_since_epoch().count() != 0 &&
+                                (now - macos_input->last_mouse_down_time[slot]) < MULTICLICK_DELAY_MS;
+      const bool near = std::hypot(
+                          mouse_position.x - macos_input->last_mouse_down_pos[slot].x,
+                          mouse_position.y - macos_input->last_mouse_down_pos[slot].y
+                        ) <= 8.0;
+      macos_input->mouse_click_count[slot] = (within_delay && near) ? (macos_input->mouse_click_count[slot] + 1) : 1;
+      macos_input->last_mouse_down_time[slot] = now;
+      macos_input->last_mouse_down_pos[slot] = mouse_position;
     }
+    const int clicks = std::max(1, macos_input->mouse_click_count[slot]);
     post_mouse(input, mac_button, event, mouse_position, mouse_position, clicks);
   }
 
@@ -813,37 +962,24 @@ namespace platf {
       input->cursor_restore_bridge->owner = nullptr;
     }
 
-    std::uint64_t disarm_token = 0;
     {
       std::lock_guard lock(input->scroll_mutex);
       input->scroll.stopping = true;
-      input->cursor.touch_suppressed = false;
-      disarm_token = input->cursor.local_pointer_monitor_token;
-      input->cursor.local_pointer_monitor_token = 0;
       input->scroll_cv.notify_all();
-    }
-    if (disarm_token != 0) {
-      disarm_local_pointer_monitor(disarm_token);
     }
     if (input->scroll_thread.joinable()) {
       input->scroll_thread.join();
     }
-    {
-      std::vector<macos_input_policy::trackpad_gesture_packet_t> cancel_pkts;
-      {
-        std::lock_guard lock(input->gesture_emitter_mutex);
-        cancel_pkts = input->trackpad_gesture_emitter.cancel_all();
-      }
-      if (!cancel_pkts.empty()) {
-        post_trackpad_gesture_packets(
-          input,
-          CGPointMake(input->cursor.last_cursor_loc.x, input->cursor.last_cursor_loc.y),
-          cancel_pkts
-        );
-      }
+    restore_cursor_from_touch(input);
+    const auto cancel_pkts = input->trackpad_gesture_emitter.cancel_all();
+    if (!cancel_pkts.empty()) {
+      post_trackpad_gesture_packets(
+        input,
+        CGPointMake(input->cursor.last_cursor_loc.x, input->cursor.last_cursor_loc.y),
+        cancel_pkts
+      );
     }
     input->reusable_gesture_event.reset();
-    macos_pen_hover_cursor_hide();
     macos_sc_set_cursor_visible(true);
 
     if (input->source) {

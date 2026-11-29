@@ -113,43 +113,6 @@ namespace stream::pacing {
     return plan;
   }
 
-  /// Proactive Adaptive FEC percentage for ordinary (non-PyroWave) UDP frames.
-  /// Preserves full configured parity on IDR frames, during warmup (<2s), for 8s
-  /// after any reported FEC recovery/loss hazard, and proactively on multi-batch
-  /// burst frames (>40 data shards) so sudden scene changes never hit Wi-Fi
-  /// queues with 5% parity. Static/small frames step down to save airtime.
-  inline int adaptive_fec_percentage(
-    int configured_fec,
-    bool is_idr,
-    std::size_t data_shards,
-    std::int64_t elapsed_since_start_ns,
-    std::optional<std::int64_t> clean_since_hazard_ns
-  ) {
-    if (configured_fec <= 5 || is_idr) {
-      return configured_fec;
-    }
-    if (elapsed_since_start_ns < 2'000'000'000LL) {
-      return configured_fec;
-    }
-    // Multi-batch motion/scene-change frames (>40 data shards, ~56 KiB) keep full
-    // configured FEC proactively: on encoders without LTR/RFI (e.g. VideoToolbox
-    // HEVC 4:4:4), a single unrecoverable motion frame forces a full IDR keyframe.
-    if (data_shards > 40) {
-      return configured_fec;
-    }
-    const auto clean_ns = clean_since_hazard_ns.value_or(elapsed_since_start_ns);
-    if (clean_ns < 8'000'000'000LL) {
-      return configured_fec;
-    }
-    // Moderate frames (21..40 data shards) never step below 10% parity so 3-4
-    // packet Wi-Fi blips remain recoverable; small/static frames (<=20 shards,
-    // which still enforce >=2 parity shards = >=10% effective parity) step to 5%.
-    if (clean_ns >= 15'000'000'000LL && data_shards <= 20) {
-      return std::min(configured_fec, 5);
-    }
-    return std::min(configured_fec, 10);
-  }
-
   /// Sub-frame burst pacing quantum (packets/ms) for oversized or IDR frames when
   /// explicit pacing options are off. Returns nullopt for ordinary small/medium
   /// frames so steady-state latency stays at zero sleep.
