@@ -220,3 +220,205 @@ TEST(MacosInputEvents, PenPressureSanitizerBlocksSpikesAndZeroFallbackJumps) {
   EXPECT_DOUBLE_EQ(sanitizer.resolve(true, 1.0f, false, false, 35), 1.0);
   EXPECT_DOUBLE_EQ(sanitizer.resolve(true, 1.0f, false, false, 35), 1.0);
 }
+
+TEST(MacosInputEvents, LocalPointerCursorRestorePolicyFiltersSyntheticAndZeroDeltaEvents) {
+  using kind_e = mip::local_pointer_event_kind_e;
+  constexpr std::int64_t self_pid = 4242;
+
+  // 1. Real physical MacBook trackpad/mouse movement restores cursor immediately.
+  EXPECT_TRUE(mip::should_restore_cursor_for_local_event({
+    kind_e::mouse_moved,
+    0,
+    0,
+    self_pid,
+    1.0,
+    0.0,
+    0.0,
+    0.0,
+  }));
+  EXPECT_TRUE(mip::should_restore_cursor_for_local_event({
+    kind_e::mouse_dragged,
+    0,
+    0,
+    self_pid,
+    0.0,
+    -2.0,
+    0.0,
+    0.0,
+  }));
+  EXPECT_TRUE(mip::should_restore_cursor_for_local_event({
+    kind_e::mouse_button_down,
+    0,
+    0,
+    self_pid,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+  }));
+  EXPECT_TRUE(mip::should_restore_cursor_for_local_event({
+    kind_e::scroll_wheel,
+    0,
+    0,
+    self_pid,
+    0.0,
+    0.0,
+    0.0,
+    -4.0,
+  }));
+
+  // 2. Third-party pointer utilities (e.g. Logi Options+, LinearMouse, Mos) also restore cursor.
+  EXPECT_TRUE(mip::should_restore_cursor_for_local_event({
+    kind_e::mouse_moved,
+    0,
+    9999,
+    self_pid,
+    2.0,
+    0.0,
+    0.0,
+    0.0,
+  }));
+
+  // 3. Zero-delta mouse moves/drags/scrolls (e.g. cursor warps or momentum-end packets) are ignored.
+  EXPECT_FALSE(mip::should_restore_cursor_for_local_event({
+    kind_e::mouse_moved,
+    0,
+    0,
+    self_pid,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+  }));
+  EXPECT_FALSE(mip::should_restore_cursor_for_local_event({
+    kind_e::mouse_dragged,
+    0,
+    0,
+    self_pid,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+  }));
+  EXPECT_FALSE(mip::should_restore_cursor_for_local_event({
+    kind_e::scroll_wheel,
+    0,
+    0,
+    self_pid,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+  }));
+  EXPECT_FALSE(mip::should_restore_cursor_for_local_event({
+    kind_e::other,
+    0,
+    0,
+    self_pid,
+    5.0,
+    5.0,
+    5.0,
+    5.0,
+  }));
+
+  // 4. Vibepollo's own synthesized touch/pen/scroll CGEvents are always ignored.
+  for (const auto kind : {kind_e::mouse_moved, kind_e::mouse_dragged, kind_e::mouse_button_down, kind_e::scroll_wheel}) {
+    EXPECT_FALSE(mip::should_restore_cursor_for_local_event({
+      kind,
+      mip::synthetic_event_user_data,
+      0,
+      self_pid,
+      4.0,
+      -3.0,
+      0.0,
+      -8.0,
+    }));
+    EXPECT_FALSE(mip::should_restore_cursor_for_local_event({
+      kind,
+      0,
+      self_pid,
+      self_pid,
+      4.0,
+      -3.0,
+      0.0,
+      -8.0,
+    }));
+  }
+}
+
+TEST(MacosInputEvents, SyntheticCGEventSourceUserDataRoundTripsThroughNSEvent) {
+  @autoreleasepool {
+    platf::cf_ref_t<CGEventSourceRef> synthetic_src {
+      CGEventSourceCreate(kCGEventSourceStateHIDSystemState)
+    };
+    ASSERT_TRUE(static_cast<bool>(synthetic_src));
+    CGEventSourceSetUserData(synthetic_src.get(), mip::synthetic_event_user_data);
+
+    // Other HID-state sources must remain isolated (userData == 0).
+    platf::cf_ref_t<CGEventSourceRef> other_src {
+      CGEventSourceCreate(kCGEventSourceStateHIDSystemState)
+    };
+    ASSERT_TRUE(static_cast<bool>(other_src));
+    EXPECT_EQ(CGEventSourceGetUserData(other_src.get()), 0);
+
+    // 1. Reusable CGEventCreate(src) preserves synthetic tag across type rewrites.
+    platf::cf_ref_t<CGEventRef> reused {CGEventCreate(synthetic_src.get())};
+    ASSERT_TRUE(static_cast<bool>(reused));
+    CGEventSetType(reused.get(), kCGEventLeftMouseDown);
+    CGEventSetType(reused.get(), kCGEventMouseMoved);
+    CGEventSetLocation(reused.get(), CGPointMake(200.0, 150.0));
+    CGEventSetDoubleValueField(reused.get(), kCGMouseEventDeltaX, 6.0);
+    NSEvent *ns_reused = [NSEvent eventWithCGEvent:reused.get()];
+    ASSERT_NE(ns_reused, nil);
+    EXPECT_EQ(CGEventGetIntegerValueField([ns_reused CGEvent], kCGEventSourceUserData), mip::synthetic_event_user_data);
+    EXPECT_FALSE(mip::should_restore_cursor_for_local_event({
+      mip::local_pointer_event_kind_e::mouse_moved,
+      CGEventGetIntegerValueField([ns_reused CGEvent], kCGEventSourceUserData),
+      0,
+      1234,
+      static_cast<double>([ns_reused deltaX]),
+      static_cast<double>([ns_reused deltaY]),
+      0.0,
+      0.0,
+    }));
+
+    // 2. Synthesized scroll wheel event carries synthetic tag through NSEvent.
+    platf::cf_ref_t<CGEventRef> synthetic_scroll {
+      CGEventCreateScrollWheelEvent(synthetic_src.get(), kCGScrollEventUnitPixel, 2, -16, 0)
+    };
+    ASSERT_TRUE(static_cast<bool>(synthetic_scroll));
+    NSEvent *ns_scroll = [NSEvent eventWithCGEvent:synthetic_scroll.get()];
+    ASSERT_NE(ns_scroll, nil);
+    EXPECT_EQ(CGEventGetIntegerValueField([ns_scroll CGEvent], kCGEventSourceUserData), mip::synthetic_event_user_data);
+    EXPECT_FALSE(mip::should_restore_cursor_for_local_event({
+      mip::local_pointer_event_kind_e::scroll_wheel,
+      CGEventGetIntegerValueField([ns_scroll CGEvent], kCGEventSourceUserData),
+      0,
+      1234,
+      0.0,
+      0.0,
+      static_cast<double>([ns_scroll scrollingDeltaX]),
+      static_cast<double>([ns_scroll scrollingDeltaY]),
+    }));
+
+    // 3. Untagged local mouse move with non-zero delta restores cursor visibility.
+    platf::cf_ref_t<CGEventRef> local_move {
+      CGEventCreateMouseEvent(other_src.get(), kCGEventMouseMoved, CGPointMake(320.0, 240.0), kCGMouseButtonLeft)
+    };
+    ASSERT_TRUE(static_cast<bool>(local_move));
+    CGEventSetDoubleValueField(local_move.get(), kCGMouseEventDeltaX, 3.0);
+    NSEvent *ns_local = [NSEvent eventWithCGEvent:local_move.get()];
+    ASSERT_NE(ns_local, nil);
+    EXPECT_EQ(CGEventGetIntegerValueField([ns_local CGEvent], kCGEventSourceUserData), 0);
+    EXPECT_TRUE(mip::should_restore_cursor_for_local_event({
+      mip::local_pointer_event_kind_e::mouse_moved,
+      CGEventGetIntegerValueField([ns_local CGEvent], kCGEventSourceUserData),
+      0,
+      1234,
+      static_cast<double>([ns_local deltaX]),
+      static_cast<double>([ns_local deltaY]),
+      0.0,
+      0.0,
+    }));
+  }
+}

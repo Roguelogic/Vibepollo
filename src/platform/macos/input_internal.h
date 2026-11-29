@@ -8,6 +8,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <memory>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -112,12 +113,20 @@ namespace platf {
 
   struct cursor_visibility_state_t {
     bool touch_suppressed {};
+    std::uint64_t local_pointer_monitor_token {};
     bool has_saved_trackpad_cursor {};
     CGPoint saved_trackpad_cursor {};
     bool trackpad_scroll_needs_warp {};
     util::point_t last_cursor_loc {};
     bool has_cursor_loc {};
     std::chrono::steady_clock::time_point last_cursor_update {};
+  };
+
+  struct macos_input_t;
+
+  struct cursor_restore_bridge_t {
+    std::mutex mutex;
+    macos_input_t *owner {};
   };
 
   struct display_geometry_t {
@@ -161,6 +170,8 @@ namespace platf {
     std::thread scroll_thread;
     scroll_engine_state_t scroll {};
     cursor_visibility_state_t cursor {};
+    std::mutex cursor_visibility_apply_mutex;
+    std::shared_ptr<cursor_restore_bridge_t> cursor_restore_bridge {};
 
     // Client-recognized hardware trackpad pinch/rotate state
     std::mutex gesture_emitter_mutex;
@@ -182,6 +193,7 @@ namespace platf {
   CGRect target_display_bounds(macos_input_t *macos_input, const CGPoint &point);
   CGPoint stream_location(macos_input_t *macos_input, const touch_port_t &touch_port, float x, float y);
   void suppress_cursor_for_touch_or_pen(macos_input_t *macos_input, bool keep_pen_reticle);
+  void sync_sc_cursor_visibility(macos_input_t *macos_input);
   void show_pen_hover_reticle(macos_input_t *macos_input, const CGPoint &location, float distance_norm, bool eraser);
   util::point_t consume_trackpad_cursor_loc(input_t &input);
   void flush_pending_cursor_restore_for_trackpad(macos_input_t *macos_input);

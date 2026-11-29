@@ -687,17 +687,23 @@ namespace platf {
       abort_continuous_scroll_gesture_without_momentum(macos_input);
       cancel_scroll_momentum(macos_input);
       bool show_cursor = false;
+      std::uint64_t disarm_token = 0;
       {
         std::lock_guard lock(macos_input->scroll_mutex);
         auto &c = macos_input->cursor;
         if (c.touch_suppressed) {
           c.touch_suppressed = false;
+          disarm_token = c.local_pointer_monitor_token;
+          c.local_pointer_monitor_token = 0;
           show_cursor = true;
         }
       }
+      if (disarm_token != 0) {
+        disarm_local_pointer_monitor(disarm_token);
+      }
       if (show_cursor) {
         macos_pen_hover_cursor_hide();
-        macos_sc_set_cursor_visible(true);
+        sync_sc_cursor_visibility(macos_input);
       }
     }
 

@@ -168,6 +168,57 @@ namespace platf {
       return CGPointMake(macos_input->cursor.last_cursor_loc.x, macos_input->cursor.last_cursor_loc.y);
     }
 
+    std::uint64_t next_local_pointer_monitor_token() noexcept {
+      static std::atomic<std::uint64_t> counter {1};
+      std::uint64_t token = counter.fetch_add(1, std::memory_order_relaxed);
+      if (token == 0) {
+        token = counter.fetch_add(1, std::memory_order_relaxed);
+      }
+      return token;
+    }
+
+    void restore_cursor_from_local_pointer(
+      const std::weak_ptr<cursor_restore_bridge_t> &weak_bridge,
+      const std::uint64_t fired_token,
+      const double cg_x,
+      const double cg_y
+    ) {
+      const auto bridge = weak_bridge.lock();
+      if (!bridge) {
+        return;
+      }
+      bool restored = false;
+      {
+        std::lock_guard bridge_lock(bridge->mutex);
+        auto *owner = bridge->owner;
+        if (!owner) {
+          return;
+        }
+        {
+          std::lock_guard scroll_lock(owner->scroll_mutex);
+          auto &c = owner->cursor;
+          if (c.touch_suppressed && c.local_pointer_monitor_token == fired_token) {
+            c.touch_suppressed = false;
+            c.local_pointer_monitor_token = 0;
+            c.trackpad_scroll_needs_warp = false;
+            c.last_cursor_loc = {cg_x, cg_y};
+            c.has_cursor_loc = true;
+            c.last_cursor_update = std::chrono::steady_clock::now();
+            c.saved_trackpad_cursor = CGPointMake(cg_x, cg_y);
+            c.has_saved_trackpad_cursor = true;
+            restored = true;
+          }
+        }
+        if (restored) {
+          sync_sc_cursor_visibility(owner);
+        }
+      }
+      if (restored) {
+        macos_pen_hover_cursor_hide();
+        BOOST_LOG(debug) << "Restored stream cursor after local macOS pointer activity"sv;
+      }
+    }
+
     void post_mouse(
       input_t &input,
       const CGMouseButton button,
@@ -205,6 +256,7 @@ namespace platf {
       const auto now = std::chrono::steady_clock::now();
 
       bool show_cursor = false;
+      std::uint64_t disarm_token = 0;
       {
         std::lock_guard lock(macos_input->scroll_mutex);
         auto &c = macos_input->cursor;
@@ -216,14 +268,19 @@ namespace platf {
         c.last_cursor_update = now;
         if (c.touch_suppressed) {
           c.touch_suppressed = false;
+          disarm_token = c.local_pointer_monitor_token;
+          c.local_pointer_monitor_token = 0;
           show_cursor = true;
         }
+      }
+      if (disarm_token != 0) {
+        disarm_local_pointer_monitor(disarm_token);
       }
       if (show_cursor) {
         CGWarpMouseCursorPosition(location);
         CGAssociateMouseAndMouseCursorPosition(true);
         macos_pen_hover_cursor_hide();
-        macos_sc_set_cursor_visible(true);
+        sync_sc_cursor_visibility(macos_input);
       }
 
       bool do_move_warp = false;
@@ -316,6 +373,7 @@ namespace platf {
       macos_input->source = CGEventSourceCreate(kCGEventSourceStateHIDSystemState);
       if (macos_input->source) {
         CGEventSourceSetLocalEventsSuppressionInterval(macos_input->source, 0.0);
+        CGEventSourceSetUserData(macos_input->source, macos_input_policy::synthetic_event_user_data);
       }
     }
     if (!macos_input->keyboard_source) {
@@ -496,6 +554,19 @@ namespace platf {
     return fallback;
   }
 
+  void sync_sc_cursor_visibility(macos_input_t *macos_input) {
+    if (!macos_input) {
+      return;
+    }
+    std::lock_guard apply_lock(macos_input->cursor_visibility_apply_mutex);
+    bool visible = true;
+    {
+      std::lock_guard lock(macos_input->scroll_mutex);
+      visible = !macos_input->cursor.touch_suppressed;
+    }
+    macos_sc_set_cursor_visible(visible);
+  }
+
   // Snapshots `saved_trackpad_cursor` once on transition from visible mouse mode and hides
   // the standard arrow cursor on SCStream while touch or Apple Pencil is active.
   void suppress_cursor_for_touch_or_pen(macos_input_t *macos_input, const bool keep_pen_reticle) {
@@ -506,6 +577,8 @@ namespace platf {
       c.trackpad_scroll_needs_warp = true;
       need_snapshot = !c.touch_suppressed;
     }
+    std::uint64_t arm_token = 0;
+    std::shared_ptr<cursor_restore_bridge_t> bridge;
     if (need_snapshot) {
       const CGPoint current_sys = raw_system_cursor_point(macos_input);
       std::lock_guard lock(macos_input->scroll_mutex);
@@ -514,11 +587,32 @@ namespace platf {
         c.saved_trackpad_cursor = current_sys;
         c.has_saved_trackpad_cursor = true;
         c.touch_suppressed = true;
+        arm_token = next_local_pointer_monitor_token();
+        c.local_pointer_monitor_token = arm_token;
+        bridge = macos_input->cursor_restore_bridge;
       }
     }
-    macos_sc_set_cursor_visible(false);
+    sync_sc_cursor_visibility(macos_input);
     if (!keep_pen_reticle) {
       macos_pen_hover_cursor_hide();
+    }
+    if (arm_token != 0 && bridge) {
+      std::weak_ptr<cursor_restore_bridge_t> weak_bridge = bridge;
+      arm_local_pointer_monitor(
+        arm_token,
+        [weak_bridge](const std::uint64_t fired_token, const double cg_x, const double cg_y) {
+          restore_cursor_from_local_pointer(weak_bridge, fired_token, cg_x, cg_y);
+        }
+      );
+      bool still_matches = false;
+      {
+        std::lock_guard lock(macos_input->scroll_mutex);
+        still_matches = macos_input->cursor.touch_suppressed &&
+                        macos_input->cursor.local_pointer_monitor_token == arm_token;
+      }
+      if (!still_matches) {
+        disarm_local_pointer_monitor(arm_token);
+      }
     }
   }
 
@@ -700,6 +794,8 @@ namespace platf {
     macos_input->cursor.has_cursor_loc = true;
     macos_input->cursor.saved_trackpad_cursor = init_cursor;
     macos_input->cursor.has_saved_trackpad_cursor = true;
+    macos_input->cursor_restore_bridge = std::make_shared<cursor_restore_bridge_t>();
+    macos_input->cursor_restore_bridge->owner = macos_input;
 
     macos_input->scroll_thread = std::thread(run_scroll_momentum_worker, macos_input);
 
@@ -712,10 +808,22 @@ namespace platf {
   void freeInput(void *p) {
     auto *input = static_cast<macos_input_t *>(p);
 
+    if (input->cursor_restore_bridge) {
+      std::lock_guard bridge_lock(input->cursor_restore_bridge->mutex);
+      input->cursor_restore_bridge->owner = nullptr;
+    }
+
+    std::uint64_t disarm_token = 0;
     {
       std::lock_guard lock(input->scroll_mutex);
       input->scroll.stopping = true;
+      input->cursor.touch_suppressed = false;
+      disarm_token = input->cursor.local_pointer_monitor_token;
+      input->cursor.local_pointer_monitor_token = 0;
       input->scroll_cv.notify_all();
+    }
+    if (disarm_token != 0) {
+      disarm_local_pointer_monitor(disarm_token);
     }
     if (input->scroll_thread.joinable()) {
       input->scroll_thread.join();

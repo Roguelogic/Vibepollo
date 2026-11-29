@@ -54,18 +54,24 @@ namespace platf {
         cancel_pkts = macos_input->trackpad_gesture_emitter.cancel_all();
       }
       CGPoint cancel_loc {};
+      std::uint64_t disarm_token = 0;
       {
         std::lock_guard lock(macos_input->scroll_mutex);
         auto &c = macos_input->cursor;
         cancel_loc = CGPointMake(c.last_cursor_loc.x, c.last_cursor_loc.y);
         c.touch_suppressed = false;
+        disarm_token = c.local_pointer_monitor_token;
+        c.local_pointer_monitor_token = 0;
         c.trackpad_scroll_needs_warp = false;
+      }
+      if (disarm_token != 0) {
+        disarm_local_pointer_monitor(disarm_token);
       }
       if (!cancel_pkts.empty()) {
         post_trackpad_gesture_packets(macos_input, cancel_loc, cancel_pkts);
       }
       macos_pen_hover_cursor_hide();
-      macos_sc_set_cursor_visible(true);
+      sync_sc_cursor_visibility(macos_input);
     }
 
     void pen_update(const touch_port_t &touch_port, const pen_input_t &pen);
@@ -239,6 +245,7 @@ namespace platf {
       if (sync_cursor) {
         const auto now_sync = std::chrono::steady_clock::now();
         bool show_cursor = false;
+        std::uint64_t disarm_token = 0;
         {
           std::lock_guard lock(macos_input->scroll_mutex);
           auto &c = macos_input->cursor;
@@ -249,11 +256,16 @@ namespace platf {
           c.has_saved_trackpad_cursor = true;
           if (c.touch_suppressed) {
             c.touch_suppressed = false;
+            disarm_token = c.local_pointer_monitor_token;
+            c.local_pointer_monitor_token = 0;
             show_cursor = true;
           }
         }
+        if (disarm_token != 0) {
+          disarm_local_pointer_monitor(disarm_token);
+        }
         if (show_cursor) {
-          macos_sc_set_cursor_visible(true);
+          sync_sc_cursor_visibility(macos_input);
         }
       }
       last_location = location;

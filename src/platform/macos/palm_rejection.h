@@ -13,6 +13,54 @@
 namespace platf::macos_input_policy {
 
   inline constexpr std::uint32_t voidlink_pencil_touch_id = 666666u;
+  inline constexpr std::int64_t synthetic_event_user_data = 0x5642504C4F494E50LL;  // "VBPLOINP"
+
+  enum class local_pointer_event_kind_e : std::uint8_t {
+    other = 0,
+    mouse_moved,
+    mouse_dragged,
+    mouse_button_down,
+    scroll_wheel,
+  };
+
+  struct local_pointer_event_info_t {
+    local_pointer_event_kind_e kind {local_pointer_event_kind_e::other};
+    std::int64_t source_user_data {};
+    std::int64_t source_pid {};
+    std::int64_t self_pid {};
+    double delta_x {};
+    double delta_y {};
+    double scroll_delta_x {};
+    double scroll_delta_y {};
+  };
+
+  /**
+   * @brief Returns true when a monitored macOS AppKit pointer/scroll event originates from a
+   *        local host pointing device (rather than Vibepollo's own synthesized touch/pen/scroll
+   *        events or a zero-delta synthetic cursor warp) and should restore stream cursor visibility.
+   */
+  constexpr bool should_restore_cursor_for_local_event(
+    const local_pointer_event_info_t &event
+  ) noexcept {
+    if (event.source_user_data == synthetic_event_user_data) {
+      return false;
+    }
+    if (event.self_pid > 0 && event.source_pid == event.self_pid) {
+      return false;
+    }
+    switch (event.kind) {
+      case local_pointer_event_kind_e::mouse_button_down:
+        return true;
+      case local_pointer_event_kind_e::mouse_moved:
+      case local_pointer_event_kind_e::mouse_dragged:
+        return event.delta_x != 0.0 || event.delta_y != 0.0;
+      case local_pointer_event_kind_e::scroll_wheel:
+        return event.scroll_delta_x != 0.0 || event.scroll_delta_y != 0.0;
+      case local_pointer_event_kind_e::other:
+      default:
+        return false;
+    }
+  }
 
   /**
    * @brief Determines whether an incoming `LI_TOUCH_EVENT_HOVER` during an active Pencil scroll/tap

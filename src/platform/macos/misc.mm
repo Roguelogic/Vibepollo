@@ -69,6 +69,7 @@
 #include "src/entry_handler.h"
 #include "src/logging.h"
 #include "src/platform/common.h"
+#include "src/platform/macos/palm_rejection.h"
 
 using namespace std::literals;
 namespace fs = std::filesystem;
@@ -3268,6 +3269,225 @@ extern "C" void macos_pen_hover_cursor_hide(void) {
     schedule_pen_hover_apply();
   }
 }
+
+namespace {
+  struct local_pointer_monitor_state_t {
+    std::mutex mutex;
+    bool armed {false};
+    std::uint64_t active_token {0};
+    platf::local_pointer_activity_cb_t callback {};
+    bool apply_pending {false};
+    id global_monitor {nil};  // main-thread only
+    id local_monitor {nil};   // main-thread only
+  };
+
+  local_pointer_monitor_state_t &local_pointer_monitor_state() {
+    static auto *state = new local_pointer_monitor_state_t();
+    return *state;
+  }
+
+  void apply_local_pointer_monitor_on_main();
+
+  void schedule_local_pointer_monitor_apply() {
+    dispatch_async(dispatch_get_main_queue(), ^{
+      @autoreleasepool {
+        apply_local_pointer_monitor_on_main();
+      }
+    });
+    CFRunLoopWakeUp(CFRunLoopGetMain());
+  }
+
+  void remove_local_pointer_monitors_on_main(local_pointer_monitor_state_t &st) {
+    if (st.global_monitor != nil) {
+      [NSEvent removeMonitor:st.global_monitor];
+      st.global_monitor = nil;
+    }
+    if (st.local_monitor != nil) {
+      [NSEvent removeMonitor:st.local_monitor];
+      st.local_monitor = nil;
+    }
+  }
+
+  platf::macos_input_policy::local_pointer_event_kind_e classify_ns_pointer_event(const NSEventType type) noexcept {
+    switch (type) {
+      case NSEventTypeMouseMoved:
+        return platf::macos_input_policy::local_pointer_event_kind_e::mouse_moved;
+      case NSEventTypeLeftMouseDragged:
+      case NSEventTypeRightMouseDragged:
+      case NSEventTypeOtherMouseDragged:
+        return platf::macos_input_policy::local_pointer_event_kind_e::mouse_dragged;
+      case NSEventTypeLeftMouseDown:
+      case NSEventTypeRightMouseDown:
+      case NSEventTypeOtherMouseDown:
+        return platf::macos_input_policy::local_pointer_event_kind_e::mouse_button_down;
+      case NSEventTypeScrollWheel:
+        return platf::macos_input_policy::local_pointer_event_kind_e::scroll_wheel;
+      default:
+        return platf::macos_input_policy::local_pointer_event_kind_e::other;
+    }
+  }
+
+  void handle_monitored_ns_pointer_event_on_main(NSEvent *event) {
+    if (event == nil) {
+      return;
+    }
+
+    const auto kind = classify_ns_pointer_event([event type]);
+    if (kind == platf::macos_input_policy::local_pointer_event_kind_e::other) {
+      return;
+    }
+
+    CGEventRef cg = [event CGEvent];
+    platf::macos_input_policy::local_pointer_event_info_t info {};
+    info.kind = kind;
+    info.self_pid = static_cast<std::int64_t>(getpid());
+    if (cg != NULL) {
+      info.source_user_data = CGEventGetIntegerValueField(cg, kCGEventSourceUserData);
+      info.source_pid = CGEventGetIntegerValueField(cg, kCGEventSourceUnixProcessID);
+    }
+    if (kind == platf::macos_input_policy::local_pointer_event_kind_e::mouse_moved ||
+        kind == platf::macos_input_policy::local_pointer_event_kind_e::mouse_dragged) {
+      info.delta_x = static_cast<double>([event deltaX]);
+      info.delta_y = static_cast<double>([event deltaY]);
+    } else if (kind == platf::macos_input_policy::local_pointer_event_kind_e::scroll_wheel) {
+      info.scroll_delta_x = static_cast<double>([event scrollingDeltaX]);
+      info.scroll_delta_y = static_cast<double>([event scrollingDeltaY]);
+    }
+
+    if (!platf::macos_input_policy::should_restore_cursor_for_local_event(info)) {
+      return;
+    }
+
+    CGPoint loc {};
+    if (cg != NULL) {
+      loc = CGEventGetLocation(cg);
+    } else {
+      const NSPoint nsLoc = [NSEvent mouseLocation];
+      const CGFloat primaryH = CGDisplayBounds(CGMainDisplayID()).size.height;
+      loc = CGPointMake(nsLoc.x, primaryH - nsLoc.y);
+    }
+
+    auto &st = local_pointer_monitor_state();
+    std::uint64_t fired_token = 0;
+    platf::local_pointer_activity_cb_t cb;
+    bool need_schedule_remove = false;
+    {
+      std::lock_guard lock(st.mutex);
+      if (!st.armed) {
+        if (!st.apply_pending) {
+          st.apply_pending = true;
+          need_schedule_remove = true;
+        }
+      } else {
+        st.armed = false;
+        fired_token = st.active_token;
+        cb = std::move(st.callback);
+        st.callback = {};
+        if (!st.apply_pending) {
+          st.apply_pending = true;
+          need_schedule_remove = true;
+        }
+      }
+    }
+    // Defer monitor removal to the next main-queue turn so AppKit never tears down
+    // the monitor object synchronously while dispatching its own callback block.
+    if (need_schedule_remove) {
+      schedule_local_pointer_monitor_apply();
+    }
+    if (cb) {
+      cb(fired_token, static_cast<double>(loc.x), static_cast<double>(loc.y));
+    }
+  }
+
+  void apply_local_pointer_monitor_on_main() {
+    auto &st = local_pointer_monitor_state();
+    bool want_armed = false;
+    {
+      std::lock_guard lock(st.mutex);
+      st.apply_pending = false;
+      want_armed = st.armed;
+    }
+
+    if (!want_armed) {
+      remove_local_pointer_monitors_on_main(st);
+      return;
+    }
+
+    if (NSApp == nil) {
+      return;
+    }
+
+    constexpr NSEventMask kPointerMask =
+      NSEventMaskMouseMoved |
+      NSEventMaskLeftMouseDragged |
+      NSEventMaskRightMouseDragged |
+      NSEventMaskOtherMouseDragged |
+      NSEventMaskLeftMouseDown |
+      NSEventMaskRightMouseDown |
+      NSEventMaskOtherMouseDown |
+      NSEventMaskScrollWheel;
+
+    if (st.global_monitor == nil) {
+      st.global_monitor = [NSEvent addGlobalMonitorForEventsMatchingMask:kPointerMask
+                                                                 handler:^(NSEvent *event) {
+                                                                   handle_monitored_ns_pointer_event_on_main(event);
+                                                                 }];
+    }
+    if (st.local_monitor == nil) {
+      st.local_monitor = [NSEvent addLocalMonitorForEventsMatchingMask:kPointerMask
+                                                               handler:^NSEvent *(NSEvent *event) {
+                                                                 handle_monitored_ns_pointer_event_on_main(event);
+                                                                 return event;
+                                                               }];
+    }
+  }
+}  // namespace
+
+namespace platf {
+  void arm_local_pointer_monitor(const std::uint64_t token, local_pointer_activity_cb_t on_local_pointer) {
+    if (token == 0 || !on_local_pointer) {
+      return;
+    }
+    bool need_schedule = false;
+    {
+      auto &st = local_pointer_monitor_state();
+      std::lock_guard lock(st.mutex);
+      st.armed = true;
+      st.active_token = token;
+      st.callback = std::move(on_local_pointer);
+      if (!st.apply_pending) {
+        st.apply_pending = true;
+        need_schedule = true;
+      }
+    }
+    if (need_schedule) {
+      schedule_local_pointer_monitor_apply();
+    }
+  }
+
+  void disarm_local_pointer_monitor(const std::uint64_t token) {
+    bool need_schedule = false;
+    {
+      auto &st = local_pointer_monitor_state();
+      std::lock_guard lock(st.mutex);
+      if (token != 0 && st.active_token != token) {
+        return;
+      }
+      if (!st.armed && !st.callback && !st.apply_pending) {
+        return;
+      }
+      st.armed = false;
+      st.callback = {};
+      if (!st.apply_pending) {
+        st.apply_pending = true;
+        need_schedule = true;
+      }
+    }
+    if (need_schedule) {
+      schedule_local_pointer_monitor_apply();
+    }
+  }
+}  // namespace platf
 
 namespace dyn {
   void *handle(const std::vector<const char *> &libs) {

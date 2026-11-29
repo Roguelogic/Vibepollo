@@ -214,6 +214,21 @@ namespace platf {
    * @brief Whether the native macOS Settings window is currently open and visible.
    */
   bool is_native_settings_window_visible();
+
+  using local_pointer_activity_cb_t = std::function<void(std::uint64_t token, double cg_x, double cg_y)>;
+
+  /**
+   * @brief Arm a one-shot AppKit global+local pointer monitor that fires when the host Mac's
+   *        physical mouse or trackpad produces input while the stream cursor is suppressed for
+   *        remote touch/pen input. Ignores Vibepollo's own synthesized CGEvents.
+   */
+  void arm_local_pointer_monitor(std::uint64_t token, local_pointer_activity_cb_t on_local_pointer);
+
+  /**
+   * @brief Disarm the one-shot local pointer monitor if its active token matches `token`
+   *        (or unconditionally when `token == 0`).
+   */
+  void disarm_local_pointer_monitor(std::uint64_t token);
 }
 
 namespace dyn {
