@@ -66,6 +66,8 @@ namespace input::validation {
         case input::voidlink::mac_magnify_magic:
         case input::voidlink::mac_rotate_magic:
           return packet_size_bounds_t {sizeof(input::voidlink::mac_trackpad_gesture_packet_t), sizeof(input::voidlink::mac_trackpad_gesture_packet_t)};
+        case input::voidlink::mac_scroll_magic:
+          return packet_size_bounds_t {sizeof(input::voidlink::mac_trackpad_scroll_packet_t), sizeof(input::voidlink::mac_trackpad_scroll_packet_t)};
         case controller_speaker_pcm::binding_magic:
           return packet_size_bounds_t {controller_speaker_pcm::binding_size, controller_speaker_pcm::binding_size};
         case SS_CONTROLLER_ARRIVAL_MAGIC:

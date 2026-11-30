@@ -45,6 +45,7 @@ struct encoder_t {
   std::unique_ptr<encoder_platform_formats_vt> formats;
   codec_t av1, hevc, h264;
   int flags;
+  codec_t prores;
 };
 @BLOCK@
 int main() {
@@ -52,6 +53,7 @@ int main() {
   assert(videotoolbox.av1.name == "av1_vt");
   assert(videotoolbox.hevc.name == "hevc_vt");
   assert(videotoolbox.h264.name == "h264_vt");
+  assert(videotoolbox.prores.name == "prores_vt");
   assert((videotoolbox.flags & PARALLEL_ENCODING) != 0);
   assert((videotoolbox.flags & YUV444_SUPPORT) != 0);
   assert(videotoolbox.formats != nullptr);

@@ -32,3 +32,16 @@ TEST(MacosWheelScroll, ClassifiesSingleAndBatchedWheelClicksImmediatelyAsDiscret
   EXPECT_FALSE(is_discrete_wheel_delta(120, true));
   EXPECT_FALSE(is_discrete_wheel_delta(-240, true));
 }
+
+TEST(MacosWheelScroll, DistinguishesImplicitAndExplicitPhaseTimeoutsAndMomentumThresholds) {
+  EXPECT_EQ(platf::wheel_scroll_policy::scroll_idle_timeout(false), std::chrono::milliseconds(85));
+  EXPECT_EQ(platf::wheel_scroll_policy::scroll_idle_timeout(true), std::chrono::milliseconds(600));
+
+  EXPECT_FALSE(platf::wheel_scroll_policy::allows_momentum_start(1, 20.0, false));
+  EXPECT_FALSE(platf::wheel_scroll_policy::allows_momentum_start(2, 9.5, false));
+  EXPECT_TRUE(platf::wheel_scroll_policy::allows_momentum_start(2, 10.0, false));
+
+  EXPECT_FALSE(platf::wheel_scroll_policy::allows_momentum_start(0, 20.0, true));
+  EXPECT_FALSE(platf::wheel_scroll_policy::allows_momentum_start(1, 5.5, true));
+  EXPECT_TRUE(platf::wheel_scroll_policy::allows_momentum_start(1, 6.0, true));
+}

@@ -46,10 +46,10 @@ namespace platf {
       }
     };
 
-    double scroll_pixels_exact(const macos_input_t *macos_input, const int high_res_distance) {
+    double scroll_pixels_exact(const macos_input_t *macos_input, const double high_res_distance) {
       const auto source_pixels_per_line = CGEventSourceGetPixelsPerLine(macos_input->source);
       const auto pixels_per_line = source_pixels_per_line > 0 ? static_cast<double>(source_pixels_per_line) : 10.0;
-      return static_cast<double>(high_res_distance) * std::max(1.0, pixels_per_line) * std::max(1, macos_input->scroll_lines_per_detent) / static_cast<double>(WHEEL_DELTA);
+      return high_res_distance * std::max(1.0, pixels_per_line) * std::max(1, macos_input->scroll_lines_per_detent) / static_cast<double>(WHEEL_DELTA);
     }
 
     void post_scroll_event_raw(macos_input_t *macos_input, const scroll_emit_t &item) {
@@ -125,7 +125,7 @@ namespace platf {
       }
 
       const double total_abs = std::hypot(s.gesture_abs_x, s.gesture_abs_y);
-      if (s.sample_count < 2 || total_abs < 10.0) {
+      if (!wheel_scroll_policy::allows_momentum_start(s.sample_count, total_abs, s.explicit_phase)) {
         s.clear_velocity();
         return false;
       }
@@ -210,9 +210,10 @@ namespace platf {
     }
 
     std::chrono::milliseconds effective_scroll_idle_timeout(const scroll_engine_state_t &s) noexcept {
-      // Touch/Pencil gestures call finish_continuous_scroll_gesture() explicitly on UP;
-      // wire trackpad streams have no explicit UP packet, so wait 85ms to avoid splitting on Wi-Fi jitter.
-      return s.has_target_loc ? 600ms : 85ms;
+      // Touch/Pencil gestures call finish_continuous_scroll_gesture() explicitly on UP,
+      // and explicit-phase trackpad streams call mac_trackpad_scroll(END) on finger lift;
+      // legacy wire trackpad streams have no explicit UP packet, so wait 85ms to avoid splitting on Wi-Fi jitter.
+      return wheel_scroll_policy::scroll_idle_timeout(s.has_target_loc || s.explicit_phase);
     }
 
     bool finish_drag_locked(
@@ -237,11 +238,73 @@ namespace platf {
           (now - s.last_x_event) > 105ms) {
         s.vx = 0.0;
       }
-      if (!s.began_posted || !start_scroll_momentum_locked(s, anchor, now, immediate_momentum)) {
+      const bool started_momentum = s.began_posted && start_scroll_momentum_locked(s, anchor, now, immediate_momentum);
+      s.explicit_phase = false;
+      if (!started_momentum) {
         s.clear_velocity();
         return s.has_target_loc;
       }
       return false;
+    }
+
+    void apply_continuous_scroll_locked(
+      scroll_engine_state_t &s,
+      const std::chrono::steady_clock::time_point now,
+      const double delta_y_px,
+      const double delta_x_px,
+      const CGPoint *target_loc,
+      const bool explicit_phase,
+      const bool force_restart,
+      scroll_emit_batch_t &batch
+    ) noexcept {
+      const bool was_in_momentum = s.in_momentum;
+      const double mom_age = was_in_momentum ?
+                               std::chrono::duration<double>(now - s.mom_start_time).count() :
+                               999.0;
+      const bool same_dir_continuation =
+        was_in_momentum && mom_age <= 0.070 &&
+        ((delta_x_px * s.mom_v0_x > 0.0 && std::abs(delta_x_px) >= 1.0) ||
+         (delta_y_px * s.mom_v0_y > 0.0 && std::abs(delta_y_px) >= 1.0));
+
+      if (was_in_momentum) {
+        const bool had_emitted = !s.momentum_first_tick;
+        s.reset_momentum();
+        if (had_emitted) {
+          queue_gesture_event(batch, s, 0, 0, 0, kCGMomentumScrollPhaseEnd);
+        }
+      }
+
+      if (s.in_gesture &&
+          (force_restart || s.explicit_phase != explicit_phase || s.has_target_loc != (target_loc != nullptr))) {
+        flush_pending_drag_locked(s, batch);
+        if (s.began_posted) {
+          queue_gesture_event(batch, s, 0, 0, kCGScrollPhaseEnded, 0);
+        }
+        s.in_gesture = false;
+        s.explicit_phase = false;
+      }
+
+      const bool starting = !s.in_gesture;
+      if (starting) {
+        s.begin_gesture(same_dir_continuation);
+      }
+      s.explicit_phase = explicit_phase;
+      s.has_target_loc = (target_loc != nullptr);
+      if (target_loc) {
+        s.target_loc = *target_loc;
+      }
+      s.last_event = now;
+
+      if (delta_x_px != 0.0 || delta_y_px != 0.0) {
+        ++s.sample_count;
+        s.gesture_abs_y += std::abs(delta_y_px);
+        s.gesture_abs_x += std::abs(delta_x_px);
+        update_axis_velocity(s.vy, s.last_y_event, now, delta_y_px, starting, s.sample_count);
+        update_axis_velocity(s.vx, s.last_x_event, now, delta_x_px, starting, s.sample_count);
+        s.target_y += delta_y_px;
+        s.target_x += delta_x_px;
+        flush_pending_drag_locked(s, batch);
+      }
     }
 
     void post_discrete_wheel_scroll(macos_input_t *macos_input, const int linesY, const int linesX) {
@@ -384,51 +447,16 @@ namespace platf {
     scroll_emit_batch_t batch;
     {
       std::lock_guard lock(macos_input->scroll_mutex);
-      auto &s = macos_input->scroll;
-      const bool was_in_momentum = s.in_momentum;
-      const double mom_age = was_in_momentum ?
-                               std::chrono::duration<double>(now - s.mom_start_time).count() :
-                               999.0;
-      const bool same_dir_continuation =
-        was_in_momentum && mom_age <= 0.070 &&
-        ((delta_x_px * s.mom_v0_x > 0.0 && std::abs(delta_x_px) >= 1.0) ||
-         (delta_y_px * s.mom_v0_y > 0.0 && std::abs(delta_y_px) >= 1.0));
-
-      if (was_in_momentum) {
-        const bool had_emitted = !s.momentum_first_tick;
-        s.reset_momentum();
-        if (had_emitted) {
-          queue_gesture_event(batch, s, 0, 0, 0, kCGMomentumScrollPhaseEnd);
-        }
-      }
-
-      if (s.in_gesture && s.has_target_loc != (target_loc != nullptr)) {
-        flush_pending_drag_locked(s, batch);
-        if (s.began_posted) {
-          queue_gesture_event(batch, s, 0, 0, kCGScrollPhaseEnded, 0);
-        }
-        s.in_gesture = false;
-      }
-      const bool starting = !s.in_gesture;
-      if (starting) {
-        s.begin_gesture(same_dir_continuation);
-      }
-      s.has_target_loc = (target_loc != nullptr);
-      if (target_loc) {
-        s.target_loc = *target_loc;
-      }
-
-      s.last_event = now;
-      ++s.sample_count;
-
-      s.gesture_abs_y += std::abs(delta_y_px);
-      s.gesture_abs_x += std::abs(delta_x_px);
-      update_axis_velocity(s.vy, s.last_y_event, now, delta_y_px, starting, s.sample_count);
-      update_axis_velocity(s.vx, s.last_x_event, now, delta_x_px, starting, s.sample_count);
-
-      s.target_y += delta_y_px;
-      s.target_x += delta_x_px;
-      flush_pending_drag_locked(s, batch);
+      apply_continuous_scroll_locked(
+        macos_input->scroll,
+        now,
+        delta_y_px,
+        delta_x_px,
+        target_loc,
+        false,
+        false,
+        batch
+      );
       macos_input->scroll_cv.notify_one();
     }
     post_scroll_batch(macos_input, batch);
@@ -459,6 +487,7 @@ namespace platf {
       auto &s = input->scroll;
       if (s.in_gesture) {
         s.in_gesture = false;
+        s.explicit_phase = false;
         flush_pending_drag_locked(s, batch);
         if (s.began_posted) {
           queue_gesture_event(batch, s, 0, 0, kCGScrollPhaseCancelled, 0);
@@ -681,5 +710,80 @@ namespace platf {
     if (!pkts.empty()) {
       post_trackpad_gesture_packets(macos_input, loc, pkts);
     }
+  }
+
+  void mac_trackpad_scroll(input_t &input, const mac_trackpad_scroll_t &scroll) {
+    auto *macos_input = static_cast<macos_input_t *>(input.get());
+    if (!macos_input || !config::input.mouse) {
+      return;
+    }
+    ensure_event_sources(macos_input);
+    flush_pending_cursor_restore_for_trackpad(macos_input);
+
+    if (scroll.phase == input::voidlink::mac_gesture_cancel) {
+      abort_continuous_scroll_gesture_without_momentum(macos_input);
+      cancel_scroll_momentum(macos_input);
+      return;
+    }
+
+    if (scroll.phase == input::voidlink::mac_gesture_end) {
+      const CGPoint anchor = snapshot_momentum_anchor(macos_input);
+      const double client_vx = std::clamp(
+        scroll_pixels_exact(macos_input, static_cast<double>(scroll.delta_x)),
+        -8000.0,
+        8000.0
+      );
+      const double client_vy = std::clamp(
+        scroll_pixels_exact(macos_input, static_cast<double>(scroll.delta_y)),
+        -8000.0,
+        8000.0
+      );
+      scroll_emit_batch_t batch;
+      bool need_warp_mark = false;
+      {
+        std::lock_guard lock(macos_input->scroll_mutex);
+        auto &s = macos_input->scroll;
+        if (s.in_gesture) {
+          const auto now = std::chrono::steady_clock::now();
+          s.vx = client_vx;
+          s.vy = client_vy;
+          s.last_x_event = now;
+          s.last_y_event = now;
+          s.last_event = now;
+          need_warp_mark = finish_drag_locked(s, anchor, now, false, batch);
+          macos_input->scroll_cv.notify_one();
+        }
+      }
+      post_scroll_batch(macos_input, batch);
+      if (need_warp_mark) {
+        mark_trackpad_scroll_needs_warp_if_suppressed(macos_input);
+      }
+      return;
+    }
+
+    if (scroll.phase != input::voidlink::mac_gesture_begin &&
+        scroll.phase != input::voidlink::mac_gesture_change) {
+      return;
+    }
+
+    const auto now = std::chrono::steady_clock::now();
+    const double dx_px = scroll_pixels_exact(macos_input, static_cast<double>(scroll.delta_x));
+    const double dy_px = scroll_pixels_exact(macos_input, static_cast<double>(scroll.delta_y));
+    scroll_emit_batch_t batch;
+    {
+      std::lock_guard lock(macos_input->scroll_mutex);
+      apply_continuous_scroll_locked(
+        macos_input->scroll,
+        now,
+        dy_px,
+        dx_px,
+        nullptr,
+        true,
+        scroll.phase == input::voidlink::mac_gesture_begin,
+        batch
+      );
+      macos_input->scroll_cv.notify_one();
+    }
+    post_scroll_batch(macos_input, batch);
   }
 }  // namespace platf

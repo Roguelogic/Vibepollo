@@ -584,6 +584,12 @@ namespace platf {
     float amount;
   };
 
+  struct mac_trackpad_scroll_t {
+    std::uint8_t phase;
+    float delta_x;
+    float delta_y;
+  };
+
   class deinit_t {
   public:
     virtual ~deinit_t() = default;
@@ -1242,6 +1248,7 @@ namespace platf {
   void pen_update(client_input_t *input, const touch_port_t &touch_port, const pen_input_t &pen);
   void pencil_side_button(client_input_t *input, const touch_port_t &touch_port, const pencil_side_button_input_t &btn);
   void mac_trackpad_gesture(input_t &input, const mac_trackpad_gesture_t &gesture);
+  void mac_trackpad_scroll(input_t &input, const mac_trackpad_scroll_t &scroll);
 
   /**
    * @brief Send a gamepad touch event to the OS.

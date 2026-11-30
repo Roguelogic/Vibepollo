@@ -17,9 +17,10 @@ extern "C" {
 namespace input::voidlink {
   // Extended pen packet adding stylus barrel roll (0..359 deg) after SS_PEN_PACKET.
   inline constexpr std::uint32_t pen_barrel_roll_magic = 0x5500000B;
-  // Native macOS trackpad pinch-magnify & two-finger rotate packets.
+  // Native macOS trackpad pinch-magnify, two-finger rotate, & explicit-phase scroll packets.
   inline constexpr std::uint32_t mac_magnify_magic = 0x5500000C;
   inline constexpr std::uint32_t mac_rotate_magic = 0x5500000E;
+  inline constexpr std::uint32_t mac_scroll_magic = 0x5500000F;
   // Native Apple Pencil double-tap & Pencil Pro squeeze packet when custom shortcut is OFF.
   inline constexpr std::uint32_t apple_pencil_side_button_magic = 0x5500000D;
 
@@ -55,6 +56,13 @@ namespace input::voidlink {
     std::uint8_t phase;
     netfloat amount;
   };
+
+  struct mac_trackpad_scroll_packet_t {
+    NV_INPUT_HEADER header;
+    std::uint8_t phase;
+    netfloat deltaX;
+    netfloat deltaY;
+  };
 #pragma pack(pop)
 
   static_assert(sizeof(SS_PEN_PACKET) == 36);
@@ -62,6 +70,7 @@ namespace input::voidlink {
   static_assert(sizeof(pen_barrel_roll_packet_t) == 40);
   static_assert(sizeof(pencil_side_button_packet_t) == 17);
   static_assert(sizeof(mac_trackpad_gesture_packet_t) == 13);
+  static_assert(sizeof(mac_trackpad_scroll_packet_t) == 17);
 
   constexpr std::uint16_t decode_roll(std::uint16_t raw_le) noexcept {
     if constexpr (std::endian::native == std::endian::big) {

@@ -32,6 +32,7 @@ namespace platf {
     bool began_posted {};
     bool in_momentum {};
     bool momentum_first_tick {};
+    bool explicit_phase {};
     int sample_count {};
     double target_x {};
     double target_y {};
@@ -82,6 +83,7 @@ namespace platf {
     void begin_gesture(const bool same_dir_continuation) noexcept {
       in_gesture = true;
       began_posted = false;
+      explicit_phase = false;
       sample_count = 0;
       target_x = 0.0;
       target_y = 0.0;

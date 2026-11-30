@@ -186,6 +186,21 @@ TEST(InputValidation, AcceptsVoidLinkPencilAndMacGesturePacketsWithExactWireSize
     write_u32_le(bytes, 4, magic);
     EXPECT_TRUE(input::validation::validate_packet(bytes));
   }
+  {
+    input::voidlink::mac_trackpad_scroll_packet_t pkt {};
+    auto bytes = packet_bytes(pkt);
+    ASSERT_EQ(bytes.size(), 17u);
+    write_u32_be(bytes, 0, bytes.size() - 4);
+    write_u32_le(bytes, 4, input::voidlink::mac_scroll_magic);
+    EXPECT_TRUE(input::validation::validate_packet(bytes));
+    bytes.pop_back();
+    write_u32_be(bytes, 0, bytes.size() - 4);
+    EXPECT_FALSE(input::validation::validate_packet(bytes));
+    bytes.push_back(0);
+    bytes.push_back(0);
+    write_u32_be(bytes, 0, bytes.size() - 4);
+    EXPECT_FALSE(input::validation::validate_packet(bytes));
+  }
 }
 
 TEST(VoidLinkPencilConsistency, RollProbeAndModeAndHdHookFilterBehaveConsistently) {

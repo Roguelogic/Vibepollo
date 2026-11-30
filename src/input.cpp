@@ -622,6 +622,14 @@ namespace input {
           << "] amount ["sv << from_netfloat(gest->amount) << ']';
         break;
       }
+      case input::voidlink::mac_scroll_magic: {
+        auto *scroll = reinterpret_cast<input::voidlink::mac_trackpad_scroll_packet_t *>(payload);
+        BOOST_LOG(verbose)
+          << "--mac trackpad scroll packet-- phase ["sv << util::hex(scroll->phase).to_string_view()
+          << "] deltaX ["sv << from_netfloat(scroll->deltaX)
+          << "] deltaY ["sv << from_netfloat(scroll->deltaY) << ']';
+        break;
+      }
       case SS_CONTROLLER_ARRIVAL_MAGIC:
         print((PSS_CONTROLLER_ARRIVAL_PACKET) payload);
         break;
@@ -1590,6 +1598,18 @@ namespace input {
     platf::mac_trackpad_gesture(platf_input, {is_rotate, packet->phase, amount});
   }
 
+  void passthrough(input::voidlink::mac_trackpad_scroll_packet_t *packet) {
+    if (!config::input.mouse || !input::voidlink::valid_gesture_phase(packet->phase)) {
+      return;
+    }
+    const float delta_x = from_netfloat(packet->deltaX);
+    const float delta_y = from_netfloat(packet->deltaY);
+    if (!std::isfinite(delta_x) || !std::isfinite(delta_y)) {
+      return;
+    }
+    platf::mac_trackpad_scroll(platf_input, {packet->phase, delta_x, delta_y});
+  }
+
   /**
    * @brief Called to pass a controller touch message to the platform backend.
    * @param input The input context pointer.
@@ -2271,6 +2291,9 @@ namespace input {
           case input::voidlink::mac_rotate_magic:
             passthrough(reinterpret_cast<input::voidlink::mac_trackpad_gesture_packet_t *>(payload), true);
             break;
+          case input::voidlink::mac_scroll_magic:
+            passthrough(reinterpret_cast<input::voidlink::mac_trackpad_scroll_packet_t *>(payload));
+            break;
           case controller_speaker_pcm::binding_magic:
             if (config::input.controller) {
               input->speaker_bindings.bind(entry.data, [&](std::uint16_t slot) {
@@ -2419,6 +2442,7 @@ namespace input {
         case SS_HSCROLL_MAGIC:
         case input::voidlink::mac_magnify_magic:
         case input::voidlink::mac_rotate_magic:
+        case input::voidlink::mac_scroll_magic:
           if (!(permission & crypto::PERM::input_mouse)) {
             return;
           } else {
