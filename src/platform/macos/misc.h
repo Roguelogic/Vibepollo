@@ -116,6 +116,7 @@ namespace platf {
   inline constexpr std::string_view remove_loginscreen_agent_arg = "--macos-remove-loginscreen-agent";
   inline constexpr std::string_view install_update_arg = "--macos-install-update";
   inline constexpr std::string_view finish_update_arg = "--macos-finish-update";
+  inline constexpr std::string_view relaunch_arg = "--macos-relaunch";
 
   /**
    * @brief Whether this process is running inside the pre-login macOS LoginWindow session.
@@ -180,6 +181,13 @@ namespace platf {
    *        refreshes LaunchServices, and launches the updated app via `/usr/bin/open`.
    */
   int run_macos_finish_update_helper(int argc, char *argv[]);
+
+  /**
+   * @brief Detached out-of-process relaunch entrypoint that waits for the exiting parent
+   *        Vibepollo PID via kqueue, then launches a fresh instance with a new PID so macOS
+   *        WindowServer / ControlCenter clean up the prior `NSStatusItem` cleanly.
+   */
+  int run_macos_relaunch_helper(int argc, char *argv[]);
 
   /**
    * @brief Check whether this running process resides inside a writable/updatable `.app` bundle.

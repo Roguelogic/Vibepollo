@@ -851,11 +851,11 @@ namespace platf {
       return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
     }
 
-    bool resolve_running_app_bundle(fs::path &out_bundle, std::string &out_reason) {
+    bool find_running_app_bundle_path(fs::path &out_bundle) {
+      out_bundle.clear();
       char executable[2048];
       uint32_t exec_size = sizeof(executable);
       if (_NSGetExecutablePath(executable, &exec_size) != 0) {
-        out_reason = "not_app_bundle";
         return false;
       }
       std::error_code ec;
@@ -868,6 +868,15 @@ namespace platf {
           contents_dir.filename() != "Contents" ||
           bundle_dir.extension() != ".app" ||
           !fs::is_directory(bundle_dir, ec)) {
+        return false;
+      }
+      out_bundle = bundle_dir;
+      return true;
+    }
+
+    bool resolve_running_app_bundle(fs::path &out_bundle, std::string &out_reason) {
+      fs::path bundle_dir;
+      if (!find_running_app_bundle_path(bundle_dir)) {
         out_reason = "not_app_bundle";
         return false;
       }
@@ -1045,7 +1054,10 @@ namespace platf {
       }
     }
 
-    bool spawn_detached_executable(const fs::path &exe_path) {
+    bool spawn_detached_executable(
+      const fs::path &exe_path,
+      const std::vector<std::string> &forwarded_args = {}
+    ) {
       posix_spawnattr_t attr;
       if (posix_spawnattr_init(&attr) != 0) {
         return false;
@@ -1062,9 +1074,16 @@ namespace platf {
       posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
 
       std::string exe_str = exe_path.string();
-      char *argv[] = {exe_str.data(), nullptr};
+      std::vector<char *> argv;
+      argv.reserve(forwarded_args.size() + 2);
+      argv.push_back(exe_str.data());
+      for (const auto &arg : forwarded_args) {
+        argv.push_back(const_cast<char *>(arg.c_str()));
+      }
+      argv.push_back(nullptr);
+
       pid_t child_pid = -1;
-      const int rc = posix_spawn(&child_pid, exe_str.c_str(), &actions, &attr, argv, *_NSGetEnviron());
+      const int rc = posix_spawn(&child_pid, exe_str.c_str(), &actions, &attr, argv.data(), *_NSGetEnviron());
       posix_spawn_file_actions_destroy(&actions);
       posix_spawnattr_destroy(&attr);
       return rc == 0 && child_pid > 0;
@@ -1136,6 +1155,18 @@ namespace platf {
         return false;
       }
       (void) ::fcntl(ready_pipe[0], F_SETFD, FD_CLOEXEC);
+      if (ready_pipe[1] <= STDERR_FILENO) {
+        const int relocated = ::fcntl(ready_pipe[1], F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
+        ::close(ready_pipe[1]);
+        if (relocated < 0) {
+          ::close(ready_pipe[0]);
+          out_detail = "Unable to relocate updater readiness pipe.";
+          return false;
+        }
+        ready_pipe[1] = relocated;
+      } else {
+        (void) ::fcntl(ready_pipe[1], F_SETFD, FD_CLOEXEC);
+      }
 
       posix_spawnattr_t attr;
       if (posix_spawnattr_init(&attr) != 0) {
@@ -1383,6 +1414,82 @@ namespace platf {
 
     launch_updated_app_bundle(target_app, reopen_ui);
     return 0;
+  }
+
+  int run_macos_relaunch_helper(int argc, char *argv[]) {
+    // --macos-relaunch <parent_pid> <bundle|exec> <target_path> [-- <forwarded_args...>]
+    if (argc < 5 || std::string_view {argv[1]} != relaunch_arg) {
+      return 2;
+    }
+
+    ::signal(SIGPIPE, SIG_IGN);
+    ::signal(SIGHUP, SIG_IGN);
+
+    if (argv[2][0] < '0' || argv[2][0] > '9') {
+      return 2;
+    }
+    char *pid_end = nullptr;
+    errno = 0;
+    const long parsed_pid = std::strtol(argv[2], &pid_end, 10);
+    if (errno != 0 || pid_end == argv[2] || *pid_end != '\0' || parsed_pid <= 1 ||
+        static_cast<long>(static_cast<pid_t>(parsed_pid)) != parsed_pid) {
+      return 2;
+    }
+    const pid_t parent_pid = static_cast<pid_t>(parsed_pid);
+    const std::string_view target_mode {argv[3]};
+    const fs::path target_path {argv[4]};
+
+    std::vector<std::string> forwarded_args;
+    if (argc > 5) {
+      if (std::string_view {argv[5]} != "--") {
+        return 2;
+      }
+      forwarded_args.reserve(static_cast<std::size_t>(argc - 6));
+      for (int i = 6; i < argc; ++i) {
+        forwarded_args.emplace_back(argv[i]);
+      }
+    }
+
+    std::error_code ec;
+    if (!macos_update_handoff::is_valid_relaunch_request(parent_pid, target_mode, target_path)) {
+      return 2;
+    }
+    if (target_mode == "bundle") {
+      if (!fs::is_directory(target_path, ec) || ec) {
+        return 2;
+      }
+    } else if (!fs::is_regular_file(target_path, ec) || ec) {
+      return 2;
+    }
+
+    const int kq = macos_update_handoff::attach_pid_exit_kqueue(parent_pid);
+    emit_updater_armed_and_close_pipe();
+
+    if (!macos_update_handoff::wait_pid_exit_kqueue(kq, parent_pid, std::chrono::seconds {20})) {
+      return 1;
+    }
+
+    wait_for_instance_lock_release(std::chrono::seconds {2});
+
+    if (target_mode == "bundle") {
+      const auto open_argv = macos_update_handoff::build_relaunch_open_argv(
+        target_path.string(),
+        false,
+        std::nullopt,
+        forwarded_args
+      );
+      if (run(open_argv) == 0) {
+        return 0;
+      }
+      char self_exe[2048];
+      uint32_t self_size = sizeof(self_exe);
+      if (_NSGetExecutablePath(self_exe, &self_size) == 0) {
+        return spawn_detached_executable(fs::path {self_exe}, forwarded_args) ? 0 : 1;
+      }
+      return 1;
+    }
+
+    return spawn_detached_executable(target_path, forwarded_args) ? 0 : 1;
   }
 
   bool install_macos_update_dmg(
@@ -2305,6 +2412,48 @@ namespace platf {
     });
   }
 
+  namespace {
+    void reexec_in_place(const char *executable) {
+      // Use POSIX_SPAWN_SETEXEC | POSIX_SPAWN_CLOEXEC_DEFAULT instead of closing every fd in
+      // user space before execv(). System frameworks (SQLite, CoreAudio, libdispatch, XPC) keep
+      // guarded fds open at atexit() time, and calling close() on them crashes with EXC_GUARD /
+      // GUARD_TYPE_FD. Letting the kernel close non-inherited fds during exec avoids touching
+      // guarded fds while still closing ASIO sockets and other non-O_CLOEXEC descriptors.
+      posix_spawnattr_t attr;
+      if (const int rc = posix_spawnattr_init(&attr); rc != 0) {
+        BOOST_LOG(fatal) << "posix_spawnattr_init() failed: "sv << rc << " ("sv << strerror(rc) << ')';
+        return;
+      }
+      if (const int rc = posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETEXEC | POSIX_SPAWN_CLOEXEC_DEFAULT); rc != 0) {
+        BOOST_LOG(fatal) << "posix_spawnattr_setflags() failed: "sv << rc << " ("sv << strerror(rc) << ')';
+        posix_spawnattr_destroy(&attr);
+        return;
+      }
+
+      posix_spawn_file_actions_t actions;
+      if (const int rc = posix_spawn_file_actions_init(&actions); rc != 0) {
+        BOOST_LOG(fatal) << "posix_spawn_file_actions_init() failed: "sv << rc << " ("sv << strerror(rc) << ')';
+        posix_spawnattr_destroy(&attr);
+        return;
+      }
+
+      for (const int fd : {STDIN_FILENO, STDOUT_FILENO, STDERR_FILENO}) {
+        if (fcntl(fd, F_GETFD) != -1) {
+          if (const int rc = posix_spawn_file_actions_addinherit_np(&actions, fd); rc != 0) {
+            BOOST_LOG(warning) << "posix_spawn_file_actions_addinherit_np("sv << fd << ") failed: "sv << rc;
+          }
+        }
+      }
+
+      // Re-exec ourselves in place with the same arguments and environment
+      pid_t pid = 0;
+      const int rc = posix_spawn(&pid, executable, &actions, &attr, lifetime::get_argv(), *_NSGetEnviron());
+      BOOST_LOG(fatal) << "posix_spawn(POSIX_SPAWN_SETEXEC) failed: "sv << rc << " ("sv << strerror(rc) << ')';
+      posix_spawn_file_actions_destroy(&actions);
+      posix_spawnattr_destroy(&attr);
+    }
+  }  // namespace
+
   void restart_on_exit() {
     char executable[2048];
     uint32_t size = sizeof(executable);
@@ -2313,43 +2462,40 @@ namespace platf {
       return;
     }
 
-    // Use POSIX_SPAWN_SETEXEC | POSIX_SPAWN_CLOEXEC_DEFAULT instead of closing every fd in
-    // user space before execv(). System frameworks (SQLite, CoreAudio, libdispatch, XPC) keep
-    // guarded fds open at atexit() time, and calling close() on them crashes with EXC_GUARD /
-    // GUARD_TYPE_FD. Letting the kernel close non-inherited fds during exec avoids touching
-    // guarded fds while still closing ASIO sockets and other non-O_CLOEXEC descriptors.
-    posix_spawnattr_t attr;
-    if (const int rc = posix_spawnattr_init(&attr); rc != 0) {
-      BOOST_LOG(fatal) << "posix_spawnattr_init() failed: "sv << rc << " ("sv << strerror(rc) << ')';
-      return;
-    }
-    if (const int rc = posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETEXEC | POSIX_SPAWN_CLOEXEC_DEFAULT); rc != 0) {
-      BOOST_LOG(fatal) << "posix_spawnattr_setflags() failed: "sv << rc << " ("sv << strerror(rc) << ')';
-      posix_spawnattr_destroy(&attr);
-      return;
-    }
+    // In normal user Aqua sessions, re-executing in place via POSIX_SPAWN_SETEXEC keeps the
+    // same PID without a NOTE_EXIT event, leaving WindowServer / ControlCenter with a stale
+    // blank NSStatusItem slot. Wait for full process exit in a detached --macos-relaunch
+    // helper instead, falling back to in-place exec for LoginWindow or spawn failure.
+    if (!is_loginwindow_session()) {
+      std::error_code ec;
+      const fs::path canon_exec = fs::weakly_canonical(fs::path {executable}, ec);
+      const fs::path exe_path = (!ec && !canon_exec.empty()) ? canon_exec : fs::path {executable};
+      const auto forwarded_args = macos_update_handoff::collect_relaunch_forwarded_args(lifetime::get_argv());
 
-    posix_spawn_file_actions_t actions;
-    if (const int rc = posix_spawn_file_actions_init(&actions); rc != 0) {
-      BOOST_LOG(fatal) << "posix_spawn_file_actions_init() failed: "sv << rc << " ("sv << strerror(rc) << ')';
-      posix_spawnattr_destroy(&attr);
-      return;
-    }
-
-    for (const int fd : {STDIN_FILENO, STDOUT_FILENO, STDERR_FILENO}) {
-      if (fcntl(fd, F_GETFD) != -1) {
-        if (const int rc = posix_spawn_file_actions_addinherit_np(&actions, fd); rc != 0) {
-          BOOST_LOG(warning) << "posix_spawn_file_actions_addinherit_np("sv << fd << ") failed: "sv << rc;
-        }
+      fs::path bundle_path;
+      std::string_view target_mode = "exec";
+      std::string target_path = exe_path.string();
+      if (find_running_app_bundle_path(bundle_path)) {
+        target_mode = "bundle";
+        target_path = bundle_path.string();
       }
+
+      const auto helper_args = macos_update_handoff::build_relaunch_helper_argv(
+        exe_path.string(),
+        relaunch_arg,
+        ::getpid(),
+        target_mode,
+        target_path,
+        forwarded_args
+      );
+      std::string detail;
+      if (spawn_detached_updater_and_wait_armed(helper_args, detail)) {
+        return;
+      }
+      BOOST_LOG(warning) << "Out-of-process relaunch helper failed ("sv << detail << "); falling back to in-place exec"sv;
     }
 
-    // Re-exec ourselves in place with the same arguments and environment
-    pid_t pid = 0;
-    const int rc = posix_spawn(&pid, executable, &actions, &attr, lifetime::get_argv(), *_NSGetEnviron());
-    BOOST_LOG(fatal) << "posix_spawn(POSIX_SPAWN_SETEXEC) failed: "sv << rc << " ("sv << strerror(rc) << ')';
-    posix_spawn_file_actions_destroy(&actions);
-    posix_spawnattr_destroy(&attr);
+    reexec_in_place(executable);
   }
 
   void restart() {

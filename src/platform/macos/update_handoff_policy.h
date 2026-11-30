@@ -83,10 +83,43 @@ namespace platf::macos_update_handoff {
     return is_safe_temp_cleanup_dir(runner_dir, runner_dir_prefix);
   }
 
+  inline std::vector<std::string> collect_relaunch_forwarded_args(char *const *argv) {
+    std::vector<std::string> args;
+    if (argv == nullptr || argv[0] == nullptr) {
+      return args;
+    }
+    for (std::size_t i = 1; argv[i] != nullptr; ++i) {
+      const std::string_view arg {argv[i]};
+      if (arg.starts_with("-psn_")) {
+        continue;
+      }
+      args.emplace_back(arg);
+    }
+    return args;
+  }
+
+  inline bool is_valid_relaunch_request(
+    const pid_t parent_pid,
+    const std::string_view target_mode,
+    const std::filesystem::path &target_path
+  ) noexcept {
+    if (parent_pid <= 1) {
+      return false;
+    }
+    if (target_mode == "bundle") {
+      return is_valid_app_bundle_path(target_path);
+    }
+    if (target_mode == "exec") {
+      return target_path.is_absolute() && !has_parent_traversal(target_path);
+    }
+    return false;
+  }
+
   inline std::vector<std::string> build_relaunch_open_argv(
     const std::string &target_app,
     const bool reopen_ui,
-    const std::optional<uid_t> as_uid = std::nullopt
+    const std::optional<uid_t> as_uid = std::nullopt,
+    const std::vector<std::string> &forwarded_args = {}
   ) {
     std::vector<std::string> argv;
     if (as_uid.has_value()) {
@@ -100,6 +133,32 @@ namespace platf::macos_update_handoff {
       argv.emplace_back("-g");
     }
     argv.push_back(target_app);
+    if (!forwarded_args.empty()) {
+      argv.emplace_back("--args");
+      argv.insert(argv.end(), forwarded_args.begin(), forwarded_args.end());
+    }
+    return argv;
+  }
+
+  inline std::vector<std::string> build_relaunch_helper_argv(
+    const std::string &helper_exe,
+    const std::string_view relaunch_flag,
+    const pid_t parent_pid,
+    const std::string_view target_mode,
+    const std::string &target_path,
+    const std::vector<std::string> &forwarded_args = {}
+  ) {
+    std::vector<std::string> argv {
+      helper_exe,
+      std::string {relaunch_flag},
+      std::to_string(parent_pid),
+      std::string {target_mode},
+      target_path,
+    };
+    if (!forwarded_args.empty()) {
+      argv.emplace_back("--");
+      argv.insert(argv.end(), forwarded_args.begin(), forwarded_args.end());
+    }
     return argv;
   }
 
