@@ -93,6 +93,8 @@ namespace platf {
     static constexpr double MULTICLICK_DISTANCE = 8.0;
     static constexpr int POINTER_PEN = 1;     // NX_TABLET_POINTER_PEN
     static constexpr int POINTER_ERASER = 3;  // NX_TABLET_POINTER_ERASER
+    static constexpr int VENDOR_POINTER_PEN = 0x0802;  // Wacom stylus tip
+    static constexpr int VENDOR_POINTER_ERASER = 0x080A;  // Wacom stylus eraser
     static constexpr int TABLET_CAPABILITIES = 0x0001 | 0x0040 | 0x0080 | 0x0100 | 0x0400 | 0x2000;
 
     static CGMouseButton mouse_button(const int pen_button) {
@@ -252,6 +254,13 @@ namespace platf {
       CGEventSetType(event, kCGEventTabletProximity);
       CGEventSetIntegerValueField(event, kCGTabletProximityEventEnterProximity, enter);
       CGEventSetIntegerValueField(event, kCGTabletProximityEventPointerType, pen_pointer);
+      // Qt apps such as Krita derive the device type from this field. Without it they treat
+      // tablet input as a mouse and never switch to the eraser.
+      CGEventSetIntegerValueField(
+        event,
+        kCGTabletProximityEventVendorPointerType,
+        pen_pointer == POINTER_ERASER ? VENDOR_POINTER_ERASER : VENDOR_POINTER_PEN
+      );
       CGEventSetIntegerValueField(event, kCGTabletProximityEventDeviceID, pen_pointer);
       CGEventSetIntegerValueField(event, kCGTabletProximityEventPointerID, pen_pointer);
       CGEventSetIntegerValueField(event, kCGTabletProximityEventSystemTabletID, 1);
