@@ -29,6 +29,7 @@
 #include "src/platform/macos/av_img_t.h"
 #include "src/platform/macos/cf_guard.h"
 #include "src/platform/macos/vt_encoder.h"
+#include "src/prores_protocol.h"
 #include "src/utility.h"
 #include "src/video.h"
 
@@ -144,13 +145,16 @@ namespace {
       height = config.height;
       framerate = config.framerate;
       codec_type = codec;
-      requested_full_range = colorspace.full_range;
-      const bool yuv444_input = config.chromaSamplingType == 1;
-      encoder_pixel_format = platf::vt::capture_pixel_format(yuv444_input, colorspace.bit_depth == 10, requested_full_range);
-      if (yuv444_input && !requested_full_range) {
-        encoder_pixel_format = kCVPixelFormatType_444YpCbCr10BiPlanarVideoRange;
-      } else if (!yuv444_input && colorspace.bit_depth == 10 && requested_full_range) {
-        encoder_pixel_format = kCVPixelFormatType_420YpCbCr10BiPlanarFullRange;
+      const bool prores = platf::vt::is_prores_codec(codec);
+      requested_full_range = prores ? true : colorspace.full_range;
+      const bool yuv444_input = prores || config.chromaSamplingType == 1;
+      encoder_pixel_format = platf::vt::capture_pixel_format(yuv444_input, prores || colorspace.bit_depth == 10, requested_full_range);
+      if (!prores) {
+        if (yuv444_input && !requested_full_range) {
+          encoder_pixel_format = kCVPixelFormatType_444YpCbCr10BiPlanarVideoRange;
+        } else if (!yuv444_input && colorspace.bit_depth == 10 && requested_full_range) {
+          encoder_pixel_format = kCVPixelFormatType_420YpCbCr10BiPlanarFullRange;
+        }
       }
       is_hdr_colorspace = video::colorspace_is_hdr(colorspace);
       // AppleAVE2 HEVC is a 3-stage hardware ASIC at 497.7 Mpx/s Turbo: keep 3 stages up to 2752x2064
@@ -158,8 +162,10 @@ namespace {
       // (capped at 248.8 Mpx/s) and gains <8% throughput from 3-stage pipelining while tripling
       // queuing latency (11.7ms -> 32.6ms at 2752x2064, 4.6ms -> 12.5ms at 1080p); keep H.264 at 1
       // in-flight frame so `wait_for_slot()` always feeds the freshest SCStream capture with zero backlog.
+      // ProRes encodes in ~3.2ms on dedicated Apple Silicon Media Engine hardware (< 8.3ms 120Hz budget),
+      // so keeping 1 in-flight frame yields minimum latency with zero backlog.
       const std::int64_t pixels_per_frame = static_cast<std::int64_t>(width) * height;
-      if (codec == kCMVideoCodecType_H264) {
+      if (codec == kCMVideoCodecType_H264 || prores) {
         max_in_flight_limit = 1;
       } else {
         max_in_flight_limit = pixels_per_frame > 6'500'000 && framerate >= 100 ? 2 : 3;
@@ -170,7 +176,7 @@ namespace {
 #else
       constexpr bool arm64 = false;
 #endif
-      const bool try_low_latency = platf::vt::try_low_latency(codec, arm64);
+      const bool try_low_latency = !prores && platf::vt::try_low_latency(codec, arm64);
       bool low_latency = try_low_latency && create_session(codec, config, true);
       if (!low_latency && !create_session(codec, config, false)) {
         BOOST_LOG(error) << "VideoToolbox could not create a compression session"sv;
@@ -180,10 +186,36 @@ namespace {
         BOOST_LOG(info) << "VideoToolbox low-latency rate control is unavailable; using standard rate control"sv;
       }
       is_low_latency = low_latency;
-      BOOST_LOG(info) << "VideoToolbox session uses "sv << (low_latency ? "low-latency"sv : "standard"sv) << " rate control"sv;
+      BOOST_LOG(info) << "VideoToolbox session uses "sv
+                      << (prores ? "ProRes intra HW"sv : (low_latency ? "low-latency"sv : "standard"sv))
+                      << " rate control"sv;
 
       set_property(kVTCompressionPropertyKey_RealTime, config::video.vt.vt_realtime ? kCFBooleanTrue : kCFBooleanFalse, "RealTime"sv);
       set_property(kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse, "AllowFrameReordering"sv);
+      if (prores) {
+        set_int_property(kVTCompressionPropertyKey_ExpectedFrameRate, config.framerate, "ExpectedFrameRate"sv);
+        apply_colorspace(colorspace);
+        if (hdr_metadata && is_hdr_colorspace) {
+          apply_hdr_metadata(*hdr_metadata, false);
+        }
+        const auto prepare_status = VTCompressionSessionPrepareToEncodeFrames(session);
+        if (prepare_status != noErr) {
+          BOOST_LOG(warning) << "VTCompressionSessionPrepareToEncodeFrames failed: "sv << prepare_status;
+        }
+        platf::vt::runtime_spec_t runtime_spec;
+        runtime_spec.active = true;
+        runtime_spec.codec = "ProRes";
+        runtime_spec.profile = std::string(prores::protocol::profile_name(config.prores_profile));
+        runtime_spec.rate_control = "Intra VBR (HW)";
+        runtime_spec.motion_search = "Intra";
+        runtime_spec.slices_per_frame = 1;
+        runtime_spec.max_in_flight = static_cast<int>(max_in_flight_limit);
+        runtime_spec.encoder_format = fourcc_string(encoder_pixel_format);
+        runtime_spec.realtime = config::video.vt.vt_realtime;
+        runtime_spec.hdr_sei_inband = false;
+        vt_telemetry().publish(this, runtime_spec);
+        return true;
+      }
       set_property(kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, kCFBooleanTrue, "PrioritizeEncodingSpeedOverQuality"sv);
       set_property(kVTCompressionPropertyKey_MaximizePowerEfficiency, kCFBooleanFalse, "MaximizePowerEfficiency"sv);
       set_int_property(CFSTR("SpatialAdaptiveQPLevel"), 0, "SpatialAdaptiveQPLevel"sv);
@@ -349,6 +381,9 @@ namespace {
     bool set_bitrate(int requested_kbps) {
       if (!session || requested_kbps <= 0) {
         return false;
+      }
+      if (platf::vt::is_prores_codec(codec_type)) {
+        return true;
       }
       const int bitrate_kbps = config::video.max_bitrate > 0 ? std::min(requested_kbps, config::video.max_bitrate) : requested_kbps;
       if (!set_int_property(kVTCompressionPropertyKey_AverageBitRate, bitrate_kbps * 1000, "AverageBitRate"sv)) {
@@ -661,29 +696,40 @@ namespace {
             sync = !not_sync || !CFBooleanGetValue(not_sync);
           }
 
+          const bool is_prores = platf::vt::is_prores_codec(self->codec_type);
           CMFormatDescriptionRef format = CMSampleBufferGetFormatDescription(sample_buffer);
           if (format && (!self->last_format || !CMFormatDescriptionEqual(format, self->last_format.get()))) {
-            if (!sync && self->last_format) {
-              BOOST_LOG(warning) << "VideoToolbox format description changed without a keyframe, forcing IDR"sv;
-              self->need_idr = true;
-            }
-            const auto full_range = CMFormatDescriptionGetExtension(format, kCMFormatDescriptionExtension_FullRangeVideo);
-            const bool encoded_full = full_range && CFEqual(full_range, kCFBooleanTrue);
-            BOOST_LOG(info) << "VideoToolbox encoded range=" << (encoded_full ? "full" : "video");
-            if (encoded_full != self->requested_full_range) {
-              BOOST_LOG(warning) << "VideoToolbox output range differs from the negotiated range";
+            if (!is_prores) {
+              if (!sync && self->last_format) {
+                BOOST_LOG(warning) << "VideoToolbox format description changed without a keyframe, forcing IDR"sv;
+                self->need_idr = true;
+              }
+              const auto full_range = CMFormatDescriptionGetExtension(format, kCMFormatDescriptionExtension_FullRangeVideo);
+              const bool encoded_full = full_range && CFEqual(full_range, kCFBooleanTrue);
+              BOOST_LOG(info) << "VideoToolbox encoded range=" << (encoded_full ? "full" : "video");
+              if (encoded_full != self->requested_full_range) {
+                BOOST_LOG(warning) << "VideoToolbox output range differs from the negotiated range";
+              }
+            } else {
+              const auto matrix = (CFStringRef) CMFormatDescriptionGetExtension(format, kCMFormatDescriptionExtension_YCbCrMatrix);
+              const auto primaries = (CFStringRef) CMFormatDescriptionGetExtension(format, kCMFormatDescriptionExtension_ColorPrimaries);
+              const auto full_range = CMFormatDescriptionGetExtension(format, kCMFormatDescriptionExtension_FullRangeVideo);
+              const bool encoded_full = full_range && CFEqual(full_range, kCFBooleanTrue);
+              BOOST_LOG(info) << "VideoToolbox ProRes encoded range=" << (encoded_full ? "full" : "video")
+                              << " matrix=" << (matrix ? [(__bridge NSString *) matrix UTF8String] : "nil")
+                              << " primaries=" << (primaries ? [(__bridge NSString *) primaries UTF8String] : "nil");
             }
             CFRetain(format);
             self->last_format.reset(format);
-            self->cached_parameter_sets = build_patched_parameter_sets(format);
+            self->cached_parameter_sets = is_prores ? std::vector<uint8_t> {} : build_patched_parameter_sets(format);
           }
 
-          if (local_force_idr && !sync) {
+          if (!is_prores && local_force_idr && !sync) {
             BOOST_LOG(warning) << "VideoToolbox did not honor IDR on frame "sv << local_meta.frame_index << ", re-arming IDR"sv;
             self->need_idr = true;
           }
 
-          if (sync) {
+          if (sync && !is_prores) {
             sync_parameter_sets = self->cached_parameter_sets;
             sync_hdr_sei = self->cached_hdr_sei;
           }
@@ -699,22 +745,46 @@ namespace {
       local_sample_buf.reset();
 
       if (ok) {
-        const bool use_cached_ps = sync && !sync_parameter_sets.empty();
-        if (use_cached_ps) {
-          encoded.data = std::move(sync_parameter_sets);
-        }
-        const std::span<const uint8_t> prefix_sei = sync ? std::span<const uint8_t> {sync_hdr_sei} : std::span<const uint8_t> {};
-        if (!platf::vt::append_annexb(sample_buffer, sync && !use_cached_ps, encoded.data, prefix_sei)) {
-          encoded.data.clear();
-          ok = false;
-          std::lock_guard lg {self->mutex};
-          self->sticky_error = true;
-          self->cv.notify_all();
+        if (platf::vt::is_prores_codec(self->codec_type)) {
+          CMBlockBufferRef block = CMSampleBufferGetDataBuffer(sample_buffer);
+          const size_t data_len = block ? CMBlockBufferGetDataLength(block) : 0;
+          if (!block || data_len == 0) {
+            ok = false;
+          } else {
+            encoded.data.resize(data_len);
+            if (CMBlockBufferCopyDataBytes(block, 0, data_len, encoded.data.data()) != kCMBlockBufferNoErr) {
+              encoded.data.clear();
+              ok = false;
+            }
+          }
+          if (!ok) {
+            std::lock_guard lg {self->mutex};
+            self->sticky_error = true;
+            self->cv.notify_all();
+          } else {
+            encoded.frame_index = local_meta.frame_index;
+            encoded.idr = true;
+            std::lock_guard lg {self->mutex};
+            self->frame_size_logger.collect_and_log(encoded.data.size() / 1000.);
+          }
         } else {
-          encoded.frame_index = local_meta.frame_index;
-          encoded.idr = sync;
-          std::lock_guard lg {self->mutex};
-          self->frame_size_logger.collect_and_log(encoded.data.size() / 1000.);
+          const bool use_cached_ps = sync && !sync_parameter_sets.empty();
+          if (use_cached_ps) {
+            encoded.data = std::move(sync_parameter_sets);
+          }
+          const std::span<const uint8_t> prefix_sei = sync ? std::span<const uint8_t> {sync_hdr_sei} : std::span<const uint8_t> {};
+          if (!platf::vt::append_annexb(sample_buffer, sync && !use_cached_ps, encoded.data, prefix_sei)) {
+            encoded.data.clear();
+            ok = false;
+            std::lock_guard lg {self->mutex};
+            self->sticky_error = true;
+            self->cv.notify_all();
+          } else {
+            encoded.frame_index = local_meta.frame_index;
+            encoded.idr = sync;
+            std::lock_guard lg {self->mutex};
+            self->frame_size_logger.collect_and_log(encoded.data.size() / 1000.);
+          }
         }
       }
 
@@ -1005,7 +1075,12 @@ namespace {
       resolution_fn(client_config.width, client_config.height);
 
       session = std::make_unique<vt_compression_session_t>();
-      const CMVideoCodecType codec = client_config.videoFormat == 1 ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264;
+      CMVideoCodecType codec = kCMVideoCodecType_H264;
+      if (client_config.videoFormat == prores::protocol::BITSTREAM_FORMAT) {
+        codec = platf::vt::prores_codec_type(client_config.prores_profile);
+      } else if (client_config.videoFormat == 1) {
+        codec = kCMVideoCodecType_HEVC;
+      }
       if (!session->init(codec, client_config, colorspace, hdr_metadata_valid ? &hdr_metadata : nullptr)) {
         session.reset();
         return false;
@@ -1339,6 +1414,60 @@ namespace platf::vt {
     auto &reg = vt_telemetry();
     std::lock_guard lg {reg.mutex};
     return reg.hw_spec;
+  }
+
+  bool is_prores_codec(CMVideoCodecType codec) {
+    return codec == kCMVideoCodecType_AppleProRes422Proxy ||
+           codec == kCMVideoCodecType_AppleProRes422LT ||
+           codec == kCMVideoCodecType_AppleProRes422 ||
+           codec == kCMVideoCodecType_AppleProRes4444;
+  }
+
+  CMVideoCodecType prores_codec_type(int profile) {
+    switch (profile) {
+      case prores::protocol::PROFILE_422_PROXY:
+        return kCMVideoCodecType_AppleProRes422Proxy;
+      case prores::protocol::PROFILE_422:
+        return kCMVideoCodecType_AppleProRes422;
+      case prores::protocol::PROFILE_4444:
+        return kCMVideoCodecType_AppleProRes4444;
+      case prores::protocol::PROFILE_422_LT:
+      default:
+        return kCMVideoCodecType_AppleProRes422LT;
+    }
+  }
+
+  bool supports_hardware_prores() {
+    @autoreleasepool {
+      NSDictionary *spec = @{
+        (NSString *) kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder: @YES,
+      };
+      VTCompressionSessionRef probe = nullptr;
+      const OSStatus status = VTCompressionSessionCreate(
+        kCFAllocatorDefault,
+        640,
+        480,
+        kCMVideoCodecType_AppleProRes422LT,
+        (__bridge CFDictionaryRef) spec,
+        nullptr,
+        nullptr,
+        nullptr,
+        nullptr,
+        &probe
+      );
+      if (status != noErr || !probe) {
+        return false;
+      }
+      CFBooleanRef hw = nullptr;
+      bool supported = false;
+      if (VTSessionCopyProperty(probe, kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder, kCFAllocatorDefault, &hw) == noErr && hw) {
+        supported = CFBooleanGetValue(hw);
+        CFRelease(hw);
+      }
+      VTCompressionSessionInvalidate(probe);
+      CFRelease(probe);
+      return supported;
+    }
   }
 
   runtime_spec_t current_runtime_spec() {

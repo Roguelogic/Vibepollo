@@ -6,10 +6,13 @@
  * src/platform/windows/pyrowave_encode.cpp instead.
  *
  * Linux builds use src/platform/linux/pyrowave_encode.cpp.
+ *
+ * macOS builds with SUNSHINE_ENABLE_PYROWAVE use
+ * src/platform/macos/pyrowave_encode.mm instead.
  */
 #include "pyrowave_host.h"
 
-#if !((defined(_WIN32) || defined(__linux__)) && defined(SUNSHINE_ENABLE_PYROWAVE))
+#if !((defined(_WIN32) || defined(__linux__) || defined(__APPLE__)) && defined(SUNSHINE_ENABLE_PYROWAVE))
 
   #include "platform/common.h"
 
@@ -30,7 +33,7 @@ namespace pyrowave::host {
 
 #endif
 
-#if !(defined(__linux__) && defined(SUNSHINE_ENABLE_PYROWAVE))
+#if !((defined(__linux__) || defined(__APPLE__)) && defined(SUNSHINE_ENABLE_PYROWAVE))
 namespace pyrowave::host {
   void shutdown() {}
 }  // namespace pyrowave::host

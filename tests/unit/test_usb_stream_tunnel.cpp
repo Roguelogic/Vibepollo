@@ -114,6 +114,50 @@ TEST(UsbStreamTunnelTest, VideoChannelLifecycleAndOverflow) {
   EXPECT_FALSE(ch.wait_for_reader(10ms));
 }
 
+TEST(UsbStreamTunnelTest, VideoChannelZeroCopyHeaderBatchAndDropOldest) {
+  usb_stream_tunnel::video_channel ch;
+
+  // Validation guards: empty, null non-zero header, header exceeding max_header_size, and > 8 MiB payload.
+  EXPECT_FALSE(ch.enqueue_latest(nullptr, 0, {}));
+  EXPECT_FALSE(ch.enqueue_latest(nullptr, 4, {1, 2, 3}));
+  std::array<char, usb_stream_tunnel::video_channel::frame_batch_t::max_header_size + 1> oversized_hdr {};
+  EXPECT_FALSE(ch.enqueue_latest(oversized_hdr.data(), oversized_hdr.size(), {1, 2, 3}));
+  std::vector<std::uint8_t> oversized_payload(8 * 1024 * 1024, 0xAA);
+  const std::array<char, 4> small_hdr {'P', 'R', 'F', 'R'};
+  EXPECT_FALSE(ch.enqueue_latest(small_hdr.data(), small_hdr.size(), std::move(oversized_payload)));
+  EXPECT_TRUE(ch.active());
+
+  // Zero-copy verify: moved vector keeps exact heap storage pointer.
+  std::vector<std::uint8_t> p1 {0x10, 0x20, 0x30, 0x40};
+  const auto *p1_orig_ptr = p1.data();
+  const std::array<char, 4> hdr1 {'H', 'D', 'R', '1'};
+  ASSERT_TRUE(ch.enqueue_latest(hdr1.data(), hdr1.size(), std::move(p1)));
+
+  usb_stream_tunnel::video_channel::frame_batch_t out1;
+  ASSERT_TRUE(ch.next_batch(out1));
+  ASSERT_EQ(out1.header_size, hdr1.size());
+  EXPECT_EQ(std::string_view(out1.header.data(), out1.header_size), "HDR1");
+  ASSERT_EQ(out1.payload_size(), 4U);
+  EXPECT_EQ(reinterpret_cast<const std::uint8_t *>(out1.payload_data()), p1_orig_ptr);
+
+  // Drop-oldest cap: queueing 3 frames keeps only the latest 2.
+  const std::array<char, 4> hdr2 {'H', 'D', 'R', '2'};
+  const std::array<char, 4> hdr3 {'H', 'D', 'R', '3'};
+  const std::array<char, 4> hdr4 {'H', 'D', 'R', '4'};
+  ASSERT_TRUE(ch.enqueue_latest(hdr2.data(), hdr2.size(), {2}));
+  ASSERT_TRUE(ch.enqueue_latest(hdr3.data(), hdr3.size(), {3}));
+  ASSERT_TRUE(ch.enqueue_latest(hdr4.data(), hdr4.size(), {4}));
+
+  usb_stream_tunnel::video_channel::frame_batch_t out2;
+  usb_stream_tunnel::video_channel::frame_batch_t out3;
+  ASSERT_TRUE(ch.next_batch(out2));
+  ASSERT_TRUE(ch.next_batch(out3));
+  EXPECT_EQ(std::string_view(out2.header.data(), out2.header_size), "HDR3");
+  EXPECT_EQ(std::string_view(out3.header.data(), out3.header_size), "HDR4");
+  EXPECT_EQ(out2.byte_payload, (std::vector<std::uint8_t> {3}));
+  EXPECT_EQ(out3.byte_payload, (std::vector<std::uint8_t> {4}));
+}
+
 TEST(UsbStreamTunnelTest, EndToEndMockUsbmuxdOfferRelaysAndDirectVideo) {
   const std::string sock_path = "/tmp/vp_usbmux_" + std::to_string(::getpid()) + ".sock";
   ::unlink(sock_path.c_str());
@@ -319,6 +363,16 @@ TEST(UsbStreamTunnelTest, EndToEndMockUsbmuxdOfferRelaysAndDirectVideo) {
   std::vector<char> received_video(expected_video_batch.size());
   asio::read(vid_sock, asio::buffer(received_video));
   EXPECT_EQ(received_video, expected_video_batch);
+
+  const std::string raw_header = "PRFR_28B_HEADER_SIMULATED___";
+  const std::string raw_payload_str = "PYROWAVE_RAW_FRAME_PAYLOAD";
+  std::vector<std::uint8_t> raw_payload(raw_payload_str.begin(), raw_payload_str.end());
+  ASSERT_TRUE(claimed->enqueue_latest(raw_header.data(), raw_header.size(), std::move(raw_payload)));
+
+  const std::string expected_raw = raw_header + raw_payload_str;
+  std::string received_raw(expected_raw.size(), '\0');
+  asio::read(vid_sock, asio::buffer(received_raw.data(), received_raw.size()));
+  EXPECT_EQ(received_raw, expected_raw);
 
   claimed->close();
   vid_sock.close();

@@ -8,6 +8,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstddef>
 #include <cstdint>
 #include <deque>
 #include <functional>
@@ -30,7 +31,30 @@ namespace usb_stream_tunnel {
 
   class video_channel {
   public:
+    struct frame_batch_t {
+      static constexpr std::size_t max_header_size = 32;
+      std::array<char, max_header_size> header {};
+      std::size_t header_size = 0;
+      std::vector<char> char_payload;
+      std::vector<std::uint8_t> byte_payload;
+
+      [[nodiscard]] std::size_t payload_size() const {
+        return !byte_payload.empty() ? byte_payload.size() : char_payload.size();
+      }
+
+      [[nodiscard]] const char *payload_data() const {
+        return !byte_payload.empty() ? reinterpret_cast<const char *>(byte_payload.data()) : char_payload.data();
+      }
+
+      [[nodiscard]] std::size_t total_size() const {
+        return header_size + payload_size();
+      }
+    };
+
     bool enqueue(std::vector<char> batch);
+    bool enqueue_latest(std::vector<char> batch);
+    bool enqueue_latest(const void *header, std::size_t header_size, std::vector<std::uint8_t> payload);
+    bool next_batch(frame_batch_t &batch);
     bool next_batch(std::vector<char> &batch);
     bool active() const;
     bool wait_for_reader(std::chrono::milliseconds timeout);
@@ -40,9 +64,11 @@ namespace usb_stream_tunnel {
     std::atomic_bool claimed {false};
 
   private:
+    bool enqueue_latest_batch(frame_batch_t &&entry);
+
     mutable std::mutex mutex_;
     std::condition_variable ready_;
-    std::deque<std::vector<char>> queue_;
+    std::deque<frame_batch_t> queue_;
     std::size_t queued_bytes_ = 0;
     bool closed_ = false;
     bool reader_started_ = false;

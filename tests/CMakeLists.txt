@@ -460,6 +460,15 @@ if(APPLE)
         LINK_LIBRARIES "-framework Cocoa" "-framework ApplicationServices")
     sunshine_register_component(NAME test_component_macos_display_policy TEST_SOURCE unit/platform/macos/test_display_policy.cpp
         PRODUCT_SOURCES "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/platform/macos/display_policy.cpp")
+    if(SUNSHINE_ENABLE_PYROWAVE AND TARGET pyrowave_metal)
+        set_source_files_properties(
+            "${CMAKE_CURRENT_LIST_DIR}/unit/test_pyrowave_macos_metal.mm"
+            PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+        sunshine_register_component(NAME test_component_pyrowave_macos_metal
+            TEST_SOURCE unit/test_pyrowave_macos_metal.mm
+            PRODUCT_SOURCES "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/pyrowave_policy.cpp"
+            LINK_LIBRARIES pyrowave_metal "-framework CoreVideo" "-framework IOSurface" "-framework Metal" "-framework Foundation" "-framework CoreFoundation" "-lobjc")
+    endif()
 endif()
 
 # --- Python component & macOS regression tests ---

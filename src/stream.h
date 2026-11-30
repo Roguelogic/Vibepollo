@@ -47,6 +47,8 @@ namespace stream {
         return "AV1";
       case 3:
         return "PyroWave";
+      case 4:
+        return "ProRes";
       default:
         return "Unknown";
     }
@@ -186,4 +188,9 @@ namespace stream {
    * @return Number of sessions updated.
    */
   int set_bitrate_for_sessions(const std::string &client_uuid, int bitrate_kbps);
+
+  /**
+   * @brief Check whether the client currently has an active Direct USB video session.
+   */
+  bool has_direct_usb_session(const std::string &client_uuid);
 }  // namespace stream

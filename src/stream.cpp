@@ -61,6 +61,7 @@ extern "C" {
 #include "process.h"
 #include "pyrowave_policy.h"
 #include "pyrowave_bandwidth.h"
+#include "prores_protocol.h"
 #include "pyrowave_protocol.h"
 #include "remote_display_topology.h"
 #include "rtsp.h"
@@ -845,6 +846,7 @@ namespace stream {
       std::atomic<std::uint32_t> idr_requests {0};
       std::atomic<std::uint32_t> invalidate_ref_count {0};
       std::atomic<std::int64_t> client_reported_losses {0};
+      std::atomic<bool> hdr_active {false};
       video::frame_timing_t timing;
       std::atomic<std::uint16_t> last_encode_latency_us10 {0};  // in 1/10 ms units
       std::atomic<std::int64_t> last_frame_index {0};
@@ -951,7 +953,9 @@ namespace stream {
   static auto broadcast = safe::make_shared<broadcast_ctx_t>(start_broadcast, end_broadcast);
 
   static video_pacing_reservation_t pacing_reservation_for_config(const config_t &config, int bitrate_override = 0) {
-    if (config::stream.pacing_max_bitrate_kbps == 0 || config.monitor.input_only) {
+    if (config::stream.pacing_max_bitrate_kbps == 0 || config.monitor.input_only ||
+        config.monitor.videoFormat == prores::protocol::BITSTREAM_FORMAT ||
+        (config.monitor.videoFormat == pyrowave::protocol::BITSTREAM_FORMAT && config.monitor.direct_usb)) {
       return {true, 0, 0};
     }
     if (config.packetsize <= int(sizeof(video_packet_raw_t) - MAX_RTP_HEADER_SIZE)) {
@@ -1029,6 +1033,21 @@ namespace stream {
 
   int set_bitrate_for_sessions(const std::string &client_uuid, int bitrate_kbps) {
     return broadcast_controls.set_bitrate_for_sessions(client_uuid, bitrate_kbps);
+  }
+
+  bool has_direct_usb_session(const std::string &client_uuid) {
+    auto ref = broadcast.try_ref();
+    if (!ref) {
+      return false;
+    }
+    auto lg = ref->control_server._sessions.lock();
+    for (const auto *session : *ref->control_server._sessions) {
+      if (session && session->video.direct_usb &&
+          (client_uuid.empty() || session->device_uuid == client_uuid)) {
+        return true;
+      }
+    }
+    return false;
   }
 
   static const char *state_name(session::state_e st) {
@@ -1709,6 +1728,7 @@ namespace stream {
     plaintext.header.payloadLength = sizeof(control_hdr_mode_t) - sizeof(control_header_v2);
 
     plaintext.enabled = hdr_info->enabled;
+    session->stats.hdr_active.store(hdr_info->enabled, std::memory_order_relaxed);
     plaintext.metadata = hdr_info->metadata;
 
     std::array<std::uint8_t, sizeof(control_encrypted_t) + crypto::cipher::round_to_pkcs7_padded(sizeof(plaintext)) + crypto::cipher::tag_size>
@@ -2537,6 +2557,7 @@ namespace stream {
       std::uint64_t cached_link_bps = 0;
       std::uint64_t cached_interface_id = 0;
       std::string cached_link_alias = "unavailable";
+      std::optional<std::chrono::steady_clock::time_point> last_prores_timestamp;
     };
     std::unordered_map<session_t *, wire_timeline_state_t> wire_timeline_by_session;
     // Persistent scratch buffer for RTP packet header interleaving so 120-144Hz streams do not
@@ -2630,6 +2651,80 @@ namespace stream {
         session->stats.last_encode_latency_us10.store(latency, std::memory_order_relaxed);
       } else {
         frame_header.frame_processing_latency = 0;
+      }
+
+      // Direct USB v2 raw frame path for intra-only codecs (Apple ProRes, PyroWave):
+      // bypasses 1392-byte RTP splitting, Reed-Solomon FEC, and per-packet encryption
+      // over reliable physical USB (usbmuxd).
+      if (session->video.direct_usb &&
+          (session->config.monitor.videoFormat == prores::protocol::BITSTREAM_FORMAT ||
+           session->config.monitor.videoFormat == pyrowave::protocol::BITSTREAM_FORMAT)) {
+        if (payload.empty() || payload.size() > prores::protocol::MAX_RAW_FRAME_BYTES) {
+          continue;
+        }
+        // Keepalive duplicates have no capture timestamp; fall back to host processing time and
+        // clamp monotonically per session so capture-stamped real frames never go backwards
+        // behind a keepalive frame (which would produce negative Host Frametime deltas).
+        auto frame_ts = packet->frame_timestamp ?
+                          *packet->frame_timestamp :
+                          (packet->host_processing_timestamp ? *packet->host_processing_timestamp : std::chrono::steady_clock::now());
+        if (wire_timeline_state.last_prores_timestamp && frame_ts <= *wire_timeline_state.last_prores_timestamp) {
+          frame_ts = *wire_timeline_state.last_prores_timestamp + std::chrono::microseconds(100);
+        }
+        wire_timeline_state.last_prores_timestamp = frame_ts;
+
+        using rtp_tick = std::chrono::duration<std::uint32_t, std::ratio<1, 90000>>;
+        const auto elapsed = frame_ts - video_epoch;
+        const std::uint32_t rtp_ts = std::chrono::round<rtp_tick>(elapsed).count();
+        const std::uint64_t pts_us = static_cast<std::uint64_t>(
+          std::max<std::int64_t>(0, std::chrono::duration_cast<std::chrono::microseconds>(elapsed).count())
+        );
+        const bool is_hdr = session->stats.hdr_active.load(std::memory_order_relaxed) &&
+                            session->config.monitor.dynamicRange != 0 &&
+                            !session->config.monitor.prefer_sdr_10bit &&
+                            !session->config.monitor.force_sdr;
+
+        prores::protocol::raw_frame_header_t raw_header {};
+        raw_header.magic = prores::protocol::RAW_FRAME_MAGIC;
+        raw_header.payload_length = static_cast<std::uint32_t>(payload.size());
+        raw_header.frame_index = static_cast<std::uint32_t>(packet->frame_index());
+        raw_header.rtp_timestamp = rtp_ts;
+        raw_header.presentation_time_us = pts_us;
+        raw_header.host_latency_us10 = frame_header.frame_processing_latency;
+        raw_header.flags = static_cast<std::uint16_t>(
+          prores::protocol::RAW_FRAME_FLAG_IDR | (is_hdr ? prores::protocol::RAW_FRAME_FLAG_HDR : 0u)
+        );
+
+        session->stats.wire_frame_index.store(packet->frame_index(), std::memory_order_relaxed);
+        const std::size_t raw_frame_bytes = sizeof(raw_header) + payload.size();
+        bool enqueued = false;
+        if (payload_with_replacements.empty()) {
+          if (auto *generic = dynamic_cast<video::packet_raw_generic *>(packet.get())) {
+            enqueued = session->video.direct_usb->enqueue_latest(
+              &raw_header, sizeof(raw_header), std::move(generic->frame_data)
+            );
+          } else {
+            std::vector<std::uint8_t> copy(payload.size());
+            std::memcpy(copy.data(), payload.data(), payload.size());
+            enqueued = session->video.direct_usb->enqueue_latest(
+              &raw_header, sizeof(raw_header), std::move(copy)
+            );
+          }
+        } else {
+          enqueued = session->video.direct_usb->enqueue_latest(
+            &raw_header, sizeof(raw_header), std::move(payload_with_replacements)
+          );
+        }
+        if (enqueued) {
+          session->stats.frames_sent.fetch_add(1, std::memory_order_relaxed);
+          session->stats.packets_sent.fetch_add(1, std::memory_order_relaxed);
+          session->stats.bytes_sent.fetch_add(raw_frame_bytes, std::memory_order_relaxed);
+          session->stats.last_frame_index.store(packet->frame_index(), std::memory_order_relaxed);
+        } else if (!send_cancelled()) {
+          BOOST_LOG(warning) << "Direct USB raw video channel closed; stopping session"sv;
+          session::stop(*session);
+        }
+        continue;
       }
 
       // Insert space for packet headers

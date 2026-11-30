@@ -120,3 +120,11 @@ if(SUNSHINE_ENABLE_TRAY)
 endif()
 
 list(APPEND PLATFORM_TARGET_FILES "${CMAKE_SOURCE_DIR}/src/platform/macos/managed_app_focus.mm")
+
+if(SUNSHINE_ENABLE_PYROWAVE)
+    set_source_files_properties(
+            "${CMAKE_SOURCE_DIR}/src/platform/macos/pyrowave_encode.mm"
+            PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+    list(APPEND PLATFORM_TARGET_FILES "${CMAKE_SOURCE_DIR}/src/platform/macos/pyrowave_encode.mm")
+    list(APPEND SUNSHINE_EXTERNAL_LIBRARIES "-framework Metal" "-framework IOSurface")
+endif()

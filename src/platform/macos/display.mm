@@ -1062,6 +1062,11 @@ namespace platf {
       );
     }
 
+    void configure_pyrowave(OSType format, int frame_width, int frame_height) {
+      lock_cpu_pixels = false;
+      set_format(format, frame_width, frame_height);
+    }
+
   private:
     void set_format(const OSType format, const int frame_width, const int frame_height) {
       std::lock_guard lock {mutex};
@@ -1259,4 +1264,34 @@ namespace platf {
     // We don't track GPU state, so we will always reenumerate. Fortunately, it is fast on macOS.
     return true;
   }
+
+  namespace macos {
+    bool configure_pyrowave_display(display_t &disp, int width, int height, OSType pixel_format, bool hdr) {
+      @autoreleasepool {
+        if (auto *av_disp = dynamic_cast<av_display_t *>(&disp)) {
+          av_disp->lock_cpu_pixels.store(false, std::memory_order_relaxed);
+          if (!av_disp->av_capture) {
+            return false;
+          }
+          if (width > 0 && height > 0) {
+            [av_disp->av_capture setFrameWidth:width frameHeight:height];
+          }
+          if ([av_disp->av_capture isKindOfClass:[SCVideo class]]) {
+            static_cast<SCVideo *>(av_disp->av_capture).hdr = hdr;
+          }
+          av_disp->av_capture.pixelFormat = pixel_format;
+          return true;
+        }
+        if (auto *black_disp = dynamic_cast<black_display_t *>(&disp)) {
+          black_disp->configure_pyrowave(
+            pixel_format,
+            width > 0 ? width : black_disp->width,
+            height > 0 ? height : black_disp->height
+          );
+          return true;
+        }
+        return false;
+      }
+    }
+  }  // namespace macos
 }  // namespace platf

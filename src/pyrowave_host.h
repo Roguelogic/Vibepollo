@@ -41,6 +41,7 @@ namespace pyrowave::host {
     int critical_fec_percentage = 0;
     std::size_t min_parity_shards = 2;
     bool critical_fec = false;  ///< Adds critical FEC; record framing also keeps a stable image budget for adaptive detail FEC.
+    bool direct_usb = false;  ///< Direct USB v2 raw frame transport (no RTP splitting or FEC).
   };
 
   inline std::optional<policy::wire_budget_t> wire_budget(const session_params_t &params) {

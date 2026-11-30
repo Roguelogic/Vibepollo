@@ -71,6 +71,7 @@
 #include "remote_session.h"
 #include "remote_display_topology.h"
 #include "platform/common.h"
+#include "prores_protocol.h"
 #include "pyrowave_protocol.h"
 #include "pyrowave_udp_probe.h"
 #include "state_storage.h"
@@ -4534,6 +4535,9 @@ namespace nvhttp {
       if (advertised_video.pyrowave_mode >= 2) {
         codec_mode_flags |= pyrowave::protocol::SCM_MASK_PYROWAVE;
       }
+      if (advertised_video.prores_mode >= 2) {
+        codec_mode_flags |= prores::protocol::SCM_MASK_PRORES;
+      }
       tree.put("root.ServerCodecModeSupport", codec_mode_flags);
 
       tree.put("root.PairStatus", pair_status);
@@ -7259,13 +7263,16 @@ launch_session->exact_target_hold.reset();
     // Clamp to the host bitrate ceiling. max_bitrate == 0 means "unlimited" in config, so also
     // enforce an absolute ceiling to keep the value sane and avoid overflow downstream
     // (bitrate_kbps * 1000 must fit the encoder's 32-bit rate-control fields).
+    const bool direct_usb = stream::has_direct_usb_session(verified_client->uuid);
     constexpr int absolute_max_bitrate_kbps = 500000;  // 500 Mbps
+    constexpr int direct_usb_max_bitrate_kbps = 2000000;  // 2 Gbps (fits signed 32-bit bps)
     int applied = requested;
-    if (config::video.max_bitrate > 0 && applied > config::video.max_bitrate) {
+    if (!direct_usb && config::video.max_bitrate > 0 && applied > config::video.max_bitrate) {
       applied = config::video.max_bitrate;
     }
-    if (applied > absolute_max_bitrate_kbps) {
-      applied = absolute_max_bitrate_kbps;
+    const int ceiling_kbps = direct_usb ? direct_usb_max_bitrate_kbps : absolute_max_bitrate_kbps;
+    if (applied > ceiling_kbps) {
+      applied = ceiling_kbps;
     }
     if (applied != requested) {
       BOOST_LOG(info) << "Clamped requested bitrate "sv << requested << " kbps to "sv << applied << " kbps"sv;

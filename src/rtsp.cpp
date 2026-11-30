@@ -41,6 +41,7 @@ extern "C" {
 #include "logging.h"
 #include "network.h"
 #include "nvhttp.h"
+#include "prores_protocol.h"
 #include "pyrowave_protocol.h"
 #include "pyrowave_bandwidth.h"
 #if defined(_WIN32)
@@ -2174,9 +2175,11 @@ namespace rtsp_stream {
       ss << "a=x-ss-general.applePencilSideButtons:1"sv << std::endl;
     }
     if (config::input.mouse) {
-      // Enable VoidLink smooth trackpad pinch-magnify (`SS_MAC_MAGNIFY_MAGIC`), while keeping
-      // `macTrackpadRotate` off so 2-finger horizontal swipes in Safari are never hijacked by twist.
+      // Enable VoidLink smooth trackpad pinch-magnify (`SS_MAC_MAGNIFY_MAGIC`) and explicit-phase
+      // scroll (`SS_MAC_SCROLL_MAGIC`), while keeping `macTrackpadRotate` off so 2-finger
+      // horizontal swipes in Safari are never hijacked by twist.
       ss << "a=x-ss-general.macTrackpadSimulation:1"sv << std::endl;
+      ss << "a=x-ss-general.macTrackpadScroll:1"sv << std::endl;
     }
 #endif
 
@@ -2217,6 +2220,11 @@ namespace rtsp_stream {
     if (video::active_pyrowave_mode >= 2) {
       ss << pyrowave::protocol::DESCRIBE_RTPMAP << std::endl;
       ss << pyrowave::protocol::DESCRIBE_BITSTREAM_ATTRIBUTE << pyrowave::protocol::BITSTREAM_ID << std::endl;
+    }
+
+    // Apple ProRes 422 hardware capability marker (Direct USB wired streaming).
+    if (video::active_prores_mode >= 2) {
+      ss << prores::protocol::DESCRIBE_RTPMAP << std::endl;
     }
 
     if (!session->surround_params.empty()) {
@@ -2493,7 +2501,12 @@ namespace rtsp_stream {
       BOOST_LOG(info) << "Client Requested bitrate is [" << configuredBitrateKbps << "kbps]";
 
       if (config::video.max_bitrate > 0) {
-        if (config::video.max_bitrate < configuredBitrateKbps) {
+        if (session->direct_usb_video) {
+          if (config::video.max_bitrate < configuredBitrateKbps) {
+            BOOST_LOG(info) << "Bypassing max_bitrate cap [" << config::video.max_bitrate
+                            << "kbps] for Direct USB video";
+          }
+        } else if (config::video.max_bitrate < configuredBitrateKbps) {
           configuredBitrateKbps = config::video.max_bitrate;
         }
       }
@@ -2593,7 +2606,17 @@ namespace rtsp_stream {
     }
 
     const bool pyrowave_session = config.monitor.videoFormat == pyrowave::protocol::BITSTREAM_FORMAT;
+    const bool prores_session = config.monitor.videoFormat == prores::protocol::BITSTREAM_FORMAT;
+    if (prores_session) {
+      int requested_profile = prores::protocol::PROFILE_422_LT;
+      if (const auto it = args.find(prores::protocol::ANNOUNCE_PROFILE); it != args.end()) {
+        requested_profile = std::clamp<int>((int) util::from_view(it->second), prores::protocol::PROFILE_422_PROXY, prores::protocol::PROFILE_4444);
+      }
+      config.monitor.prores_profile = requested_profile;
+      BOOST_LOG(info) << "Client requested Apple ProRes: profile="sv << prores::protocol::profile_name(requested_profile);
+    }
     if (pyrowave_session) {
+      config.monitor.direct_usb = static_cast<bool>(session->direct_usb_video);
       // Aurora's adaptive-FEC attribute or our record-framing feature bit selects
       // record framing; other PyroWave clients get length-prefixed frames.
       std::optional<std::uint32_t> pyrowave_features;
@@ -2640,7 +2663,8 @@ namespace rtsp_stream {
     const bool hevc_main10 = config.monitor.videoFormat == 1 && video::active_hevc_mode >= 3;
     const bool av1_main10 = config.monitor.videoFormat == 2 && video::active_av1_mode >= 3;
     const bool pyrowave_10bit = pyrowave_session && video::active_pyrowave_mode >= 2;
-    const bool supports_10bit_dynamic_range = hevc_main10 || av1_main10 || pyrowave_10bit;
+    const bool prores_10bit = prores_session && video::active_prores_mode >= 2;
+    const bool supports_10bit_dynamic_range = hevc_main10 || av1_main10 || pyrowave_10bit || prores_10bit;
     config.monitor.force_sdr = session->force_sdr;
     if (prefer_10bit_sdr) {
       if (supports_10bit_dynamic_range) {
@@ -2706,7 +2730,7 @@ namespace rtsp_stream {
       // traffic doesn't exceed the user's selected bitrate when the FEC shards are included.
       // PyroWave only adds parity to its few critical packets (see stream.cpp), so it
       // reserves its baseline parity and packet overhead in the per-frame budget.
-      if (config::stream.fec_percentage <= 80 && !pyrowave_session) {
+      if (config::stream.fec_percentage <= 80 && !pyrowave_session && !prores_session) {
         configuredBitrateKbps /= 100.f / (100 - config::stream.fec_percentage);
       }
 
@@ -2761,9 +2785,18 @@ namespace rtsp_stream {
       return false;
     }
 
+    if (prores_session && video::active_prores_mode < 2) {
+      BOOST_LOG(warning) << "Apple ProRes is unsupported on this host, yet the client requested ProRes"sv;
+
+      respond(socket->sock, *session, &option, 400, "BAD REQUEST", req->sequenceNumber, {});
+      return false;
+    }
+
     // Check that any required encryption is enabled
     auto encryption_mode = net::encryption_mode_for_address(socket->sock.remote_endpoint().address());
+    const bool usb_raw_video_session = (prores_session || pyrowave_session) && session->direct_usb_video;
     if (encryption_mode == config::ENCRYPTION_MODE_MANDATORY &&
+        !usb_raw_video_session &&
         (config.encryptionFlagsEnabled & (SS_ENC_VIDEO | SS_ENC_AUDIO)) != (SS_ENC_VIDEO | SS_ENC_AUDIO)) {
       BOOST_LOG(error) << "Rejecting client that cannot comply with mandatory encryption requirement"sv;
 
@@ -2782,9 +2815,15 @@ namespace rtsp_stream {
     auto remote_address = remote_endpoint.address().to_string();
 
     const auto usb_video = args.find("x-ml-video.usbStreamVersion"sv);
+    const std::string_view expected_usb_version = (prores_session || pyrowave_session) ? prores::protocol::USB_RAW_STREAM_VERSION : "1"sv;
+    if (prores_session && (!session->direct_usb_video || !session->direct_usb_video->active())) {
+      BOOST_LOG(warning) << "Rejecting Apple ProRes request without an active Direct USB video tunnel"sv;
+      respond(socket->sock, *session, &option, 461, "Direct USB Video Required for ProRes", req->sequenceNumber, {});
+      return false;
+    }
     if (session->direct_usb_video || usb_video != args.end()) {
       if (!session->direct_usb_video || !session->direct_usb_video->active() ||
-          usb_video == args.end() || usb_video->second != "1"sv ||
+          usb_video == args.end() || usb_video->second != expected_usb_version ||
           !session->setup_video || config.monitor.input_only ||
           config.packetsize <= 0 || config.packetsize > 65000) {
         respond(socket->sock, *session, &option, 461, "Direct USB Video Unavailable", req->sequenceNumber, {});
@@ -2881,7 +2920,7 @@ namespace rtsp_stream {
         // end_broadcast(), which joins a control thread that itself waits on this gate.
         _hot_apply_gate.unlock();
         lifecycle_lock.unlock();
-        server->post([server, socket = std::move(socket), session = std::move(session), sequence_number, startup_failed, startup_status, startup_error = std::move(startup_error), virtual_display_guid_bytes = launch_session->virtual_display_guid_bytes, audio_codec_name = std::string(audio::dolby_codec_name(selected_audio_codec))]() mutable {
+        server->post([server, socket = std::move(socket), session = std::move(session), sequence_number, startup_failed, startup_status, startup_error = std::move(startup_error), virtual_display_guid_bytes = launch_session->virtual_display_guid_bytes, audio_codec_name = std::string(audio::dolby_codec_name(selected_audio_codec)), raw_usb = (config.monitor.videoFormat == prores::protocol::BITSTREAM_FORMAT || config.monitor.videoFormat == pyrowave::protocol::BITSTREAM_FORMAT)]() mutable {
           OPTION_ITEM completion_option {};
           completion_option.option = const_cast<char *>("CSeq");
           auto completion_seqn = std::to_string(sequence_number);
@@ -2903,7 +2942,7 @@ namespace rtsp_stream {
             OPTION_ITEM usb_video_option {};
             if (session->direct_usb_video) {
               usb_video_option.option = const_cast<char *>("X-SS-USB-Video-Version");
-              usb_video_option.content = const_cast<char *>("1");
+              usb_video_option.content = const_cast<char *>(raw_usb ? "2" : "1");
               audio_codec_option.next = &usb_video_option;
             }
             respond(socket->sock, *session, &completion_option, 200, "OK", sequence_number, {});

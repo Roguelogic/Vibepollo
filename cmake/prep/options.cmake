@@ -13,7 +13,11 @@ option(BUILD_WERROR "Enable -Werror flag." OFF)
 option(SUNSHINE_CONFIGURE_ONLY "Configure special files only, then exit." OFF)
 
 option(SUNSHINE_ENABLE_TRAY "Enable system tray icon." ON)
-option(SUNSHINE_ENABLE_PYROWAVE "Enable the PyroWave video codec." OFF)
+if(APPLE)
+    option(SUNSHINE_ENABLE_PYROWAVE "Enable the PyroWave video codec." ON)
+else()
+    option(SUNSHINE_ENABLE_PYROWAVE "Enable the PyroWave video codec." OFF)
+endif()
 option(BOOST_USE_STATIC "Use static boost libraries." OFF)
 
 option(SUNSHINE_BUILD_HOMEBREW "Enable a Homebrew build." OFF)

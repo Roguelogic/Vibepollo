@@ -4,10 +4,12 @@
  */
 #include "usb_stream_tunnel.h"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <charconv>
 #include <chrono>
+#include <cstring>
 #include <fcntl.h>
 #include <memory>
 #include <poll.h>
@@ -55,6 +57,7 @@ namespace usb_stream_tunnel {
     constexpr std::size_t max_channels = 32;
     constexpr unsigned direct_video_service = 7;
     constexpr std::size_t max_video_queue = 2 * 1024 * 1024;
+    constexpr std::size_t max_raw_video_queue = 8 * 1024 * 1024;
 
     std::mutex video_offers_mutex;
     std::unordered_map<std::string, std::weak_ptr<video_channel>> video_offers;
@@ -145,7 +148,8 @@ namespace usb_stream_tunnel {
         const auto count = writing ? socket.write_some(asio::buffer(bytes, size), error) :
                                      socket.read_some(asio::buffer(bytes, size), error);
         if (would_block(error)) {
-          std::this_thread::sleep_for(2ms);
+          struct pollfd pfd {socket.native_handle(), static_cast<short>(writing ? POLLOUT : POLLIN), 0};
+          (void) ::poll(&pfd, 1, 2);
           continue;
         }
         if (error || count == 0) {
@@ -153,6 +157,55 @@ namespace usb_stream_tunnel {
         }
         bytes += count;
         size -= count;
+      }
+    }
+
+    // Scatter-gather USB write for a small inline frame header plus a zero-copy moved payload.
+    void transfer_iov(
+      mux_socket &socket,
+      const char *part1,
+      std::size_t size1,
+      const char *part2,
+      std::size_t size2,
+      const util::stop_token &stop,
+      const video_channel *video = nullptr
+    ) {
+      const auto deadline = std::chrono::steady_clock::now() + 3s;
+      while (size1 + size2 > 0) {
+        if (stop.stop_requested() || (video && !video->active()) || std::chrono::steady_clock::now() >= deadline) {
+          throw std::runtime_error("USB transfer timed out");
+        }
+        error_code error;
+        std::size_t count = 0;
+        if (size1 > 0 && size2 > 0) {
+          const std::array<asio::const_buffer, 2> bufs {
+            asio::buffer(part1, size1),
+            asio::buffer(part2, size2),
+          };
+          count = socket.write_some(bufs, error);
+        } else if (size1 > 0) {
+          count = socket.write_some(asio::buffer(part1, size1), error);
+        } else {
+          count = socket.write_some(asio::buffer(part2, size2), error);
+        }
+        if (would_block(error)) {
+          struct pollfd pfd {socket.native_handle(), POLLOUT, 0};
+          (void) ::poll(&pfd, 1, 2);
+          continue;
+        }
+        if (error || count == 0) {
+          throw std::runtime_error("USB connection closed");
+        }
+        const std::size_t from1 = std::min(count, size1);
+        if (from1 > 0) {
+          part1 += from1;
+          size1 -= from1;
+        }
+        const std::size_t from2 = count - from1;
+        if (from2 > 0) {
+          part2 += from2;
+          size2 -= from2;
+        }
       }
     }
 
@@ -459,7 +512,7 @@ namespace usb_stream_tunnel {
       set_usb_thread_name("usb::video");
       asio::io_context io;
       auto usb = connect_device(io, mux_socket_path, device, stop);
-      const int sndbuf = 512 * 1024;
+      const int sndbuf = 2 * 1024 * 1024;
       (void) ::setsockopt(usb.native_handle(), SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof(sndbuf));
 
       auto channel = std::make_shared<video_channel>();
@@ -485,10 +538,10 @@ namespace usb_stream_tunnel {
             break;
           }
           channel->reader_started();
-          std::vector<char> batch;
+          video_channel::frame_batch_t batch;
           while (!stop.stop_requested() && channel->active()) {
             if (channel->next_batch(batch)) {
-              transfer(usb, batch.data(), batch.size(), true, stop, channel.get());
+              transfer_iov(usb, batch.header.data(), batch.header_size, batch.payload_data(), batch.payload_size(), stop, channel.get());
             } else {
               char byte = 0;
               const auto peeked = usb.receive(asio::buffer(&byte, 1), asio::socket_base::message_peek, error);
@@ -669,13 +722,52 @@ namespace usb_stream_tunnel {
       ready_.notify_all();
       return false;
     }
-    queued_bytes_ += batch.size();
-    queue_.push_back(std::move(batch));
+    frame_batch_t entry;
+    entry.char_payload = std::move(batch);
+    queued_bytes_ += entry.total_size();
+    queue_.push_back(std::move(entry));
     ready_.notify_one();
     return true;
   }
 
-  bool video_channel::next_batch(std::vector<char> &batch) {
+  bool video_channel::enqueue_latest_batch(frame_batch_t &&entry) {
+    const std::size_t total_size = entry.total_size();
+    std::lock_guard lock {mutex_};
+    if (closed_ || total_size == 0 || total_size > max_raw_video_queue) {
+      return false;
+    }
+    // Intra-only raw frames (ProRes / PyroWave) are self-contained: drop stale unsent frames when USB
+    // momentarily backs up so glass-to-glass latency never accumulates past 1 queued frame.
+    while (!queue_.empty() && (queue_.size() >= 2 || total_size > max_raw_video_queue - queued_bytes_)) {
+      queued_bytes_ -= queue_.front().total_size();
+      queue_.pop_front();
+    }
+    queued_bytes_ += total_size;
+    queue_.push_back(std::move(entry));
+    ready_.notify_one();
+    return true;
+  }
+
+  bool video_channel::enqueue_latest(std::vector<char> batch) {
+    frame_batch_t entry;
+    entry.char_payload = std::move(batch);
+    return enqueue_latest_batch(std::move(entry));
+  }
+
+  bool video_channel::enqueue_latest(const void *header, std::size_t header_size, std::vector<std::uint8_t> payload) {
+    if (header_size > frame_batch_t::max_header_size || (header_size > 0 && !header)) {
+      return false;
+    }
+    frame_batch_t entry;
+    if (header_size > 0) {
+      std::memcpy(entry.header.data(), header, header_size);
+      entry.header_size = header_size;
+    }
+    entry.byte_payload = std::move(payload);
+    return enqueue_latest_batch(std::move(entry));
+  }
+
+  bool video_channel::next_batch(frame_batch_t &batch) {
     std::unique_lock lock {mutex_};
     ready_.wait_for(lock, 100ms, [&] {
       return closed_ || !queue_.empty();
@@ -684,8 +776,28 @@ namespace usb_stream_tunnel {
       return false;
     }
     batch = std::move(queue_.front());
-    queued_bytes_ -= batch.size();
+    queued_bytes_ -= batch.total_size();
     queue_.pop_front();
+    return true;
+  }
+
+  bool video_channel::next_batch(std::vector<char> &batch) {
+    frame_batch_t entry;
+    if (!next_batch(entry)) {
+      return false;
+    }
+    if (entry.header_size == 0 && entry.byte_payload.empty()) {
+      batch = std::move(entry.char_payload);
+      return true;
+    }
+    batch.resize(entry.total_size());
+    if (entry.header_size > 0) {
+      std::memcpy(batch.data(), entry.header.data(), entry.header_size);
+    }
+    const std::size_t psize = entry.payload_size();
+    if (psize > 0) {
+      std::memcpy(batch.data() + entry.header_size, entry.payload_data(), psize);
+    }
     return true;
   }
 

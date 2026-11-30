@@ -1,0 +1,2 @@
+PyroWave Metal backend vendored from upstream Themaister/pyrowave (metal/ directory + LICENSE).
+Commit: a32b05e03d70826b19d4d11ff74fe166ed74371b (https://github.com/Themaister/pyrowave)

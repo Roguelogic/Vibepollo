@@ -46,7 +46,8 @@ namespace video {
        SDR encoding colorspace (encoderCscMode >> 1) : 0 - BT.601, 1 - BT.709, 2 - BT.2020 */
     int encoderCscMode;
 
-    int videoFormat;  // 0 - H.264, 1 - HEVC, 2 - AV1, 3 - PyroWave
+    int videoFormat;  // 0 - H.264, 1 - HEVC, 2 - AV1, 3 - PyroWave, 4 - ProRes
+    int prores_profile = 1;  // 0 - Proxy, 1 - LT, 2 - 422 (used when videoFormat == 4)
 
     /* Encoding color depth (bit depth): 0 - 8-bit, 1 - 10-bit
        HDR encoding activates when color depth is higher than 8-bit and the display which is being captured is operating in HDR mode */
@@ -97,6 +98,7 @@ namespace video {
     // is PyroWave, which pins and reads each capture image's own texture and
     // keyed mutex, so the capture must give every image a stable copy.
     bool shared_capture_pyrowave = false;
+    bool direct_usb = false;
   };
 
   platf::mem_type_e map_base_dev_type(AVHWDeviceType type);
@@ -290,10 +292,13 @@ namespace video {
           return hevc;
         case 2:
           return av1;
+        case 4:
+          return prores;
       }
     }
 
     uint32_t flags;
+    codec_t prores {};
   };
 
   struct encode_session_t {
@@ -480,6 +485,7 @@ namespace video {
    * selection, so this is independent of the chosen hardware encoder.
    */
   extern std::atomic_int active_pyrowave_mode;
+  extern std::atomic_int active_prores_mode;
   extern bool last_encoder_probe_supported_ref_frames_invalidation;
   extern std::array<bool, 3> last_encoder_probe_supported_yuv444_for_codec;  // 0 - H.264, 1 - HEVC, 2 - AV1
 
@@ -492,6 +498,7 @@ namespace video {
     int hevc_mode = 0;
     int av1_mode = 0;
     int pyrowave_mode = 0;  ///< Same values as active_pyrowave_mode.
+    int prores_mode = 0;  ///< 2 when hardware Apple ProRes encode is available, else 0/1.
     std::array<bool, 3> yuv444_for_codec {};
   };
 

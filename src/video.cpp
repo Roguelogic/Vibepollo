@@ -47,7 +47,11 @@ extern "C" {
 #include "logging.h"
 #include "platform/common.h"
 #include "process.h"
+#include "prores_protocol.h"
 #include "pyrowave_host.h"
+#ifdef __APPLE__
+  #include "platform/macos/vt_encoder.h"
+#endif
 #include "sync.h"
 #include "video.h"
 #include "video_framerate_policy.h"
@@ -2069,7 +2073,16 @@ namespace video {
       {},  // Fallback options
       "h264_vt"s,
     },
-    PARALLEL_ENCODING | YUV444_SUPPORT
+    PARALLEL_ENCODING | YUV444_SUPPORT,
+    {
+      {},
+      {},
+      {},
+      {},
+      {},
+      {},
+      "prores_vt"s,
+    }
   };
 
   static const std::vector<encoder_t *> encoders {
@@ -2086,6 +2099,7 @@ namespace video {
   int active_hevc_mode;
   int active_av1_mode;
   std::atomic_int active_pyrowave_mode {0};
+  std::atomic_int active_prores_mode {0};
   bool last_encoder_probe_supported_ref_frames_invalidation = false;
   std::array<bool, 3> last_encoder_probe_supported_yuv444_for_codec = {};
   std::atomic<std::int64_t> last_negative_hdr_advertisement_probe_ns {0};
@@ -5492,7 +5506,18 @@ namespace video {
     auto colorspace = colorspace_from_client_config(config, hdr_display);
 
     platf::pix_fmt_e pix_fmt;
-    if (config.chromaSamplingType == 1) {
+    const bool prores_session = config.videoFormat == prores::protocol::BITSTREAM_FORMAT;
+    if (prores_session && !colorspace_is_hdr(colorspace)) {
+      // Apple ProRes SDR decodes as Rec. 709 on iOS/iPadOS; avoid Rec. 601 matrix/primaries shift.
+      colorspace.colorspace = colorspace_e::rec709;
+    }
+    bool vt_capture_full_range = colorspace.full_range;
+    if (prores_session) {
+      // Capture 10-bit 4:4:4 ('xf44') zero-copy into VideoToolbox so hardware ProRes 422/4444
+      // receives full native 10-bit 4:4:4 chroma with minimum encode latency on Apple Silicon.
+      pix_fmt = encoder.platform_formats->pix_fmt_yuv444_10bit;
+      vt_capture_full_range = true;
+    } else if (config.chromaSamplingType == 1) {
       // YUV 4:4:4
       if (!(encoder.flags & YUV444_SUPPORT)) {
         // Encoder can't support YUV 4:4:4 regardless of hardware capabilities
@@ -5520,9 +5545,9 @@ namespace video {
                                                                              "unknown";
 
       BOOST_LOG(info) << "Color coding: " << color_coding;
-      BOOST_LOG(info) << "Color depth: " << colorspace.bit_depth << "-bit";
-      BOOST_LOG(info) << "Chroma sampling: " << (config.chromaSamplingType == 1 ? "4:4:4" : "4:2:0");
-      BOOST_LOG(info) << "Color range: " << (colorspace.full_range ? "JPEG" : "MPEG");
+      BOOST_LOG(info) << "Color depth: " << (prores_session ? 10 : colorspace.bit_depth) << "-bit";
+      BOOST_LOG(info) << "Chroma sampling: " << (prores_session ? (config.prores_profile == prores::protocol::PROFILE_4444 ? "4:4:4 (ProRes)" : "4:2:2 (ProRes)") : (config.chromaSamplingType == 1 ? "4:4:4" : "4:2:0"));
+      BOOST_LOG(info) << "Color range: " << (prores_session ? "MPEG (ProRes)" : (colorspace.full_range ? "JPEG" : "MPEG"));
     }
 
     if (dynamic_cast<const encoder_platform_formats_avcodec *>(encoder.platform_formats.get())) {
@@ -5534,7 +5559,7 @@ namespace video {
     } else if (dynamic_cast<const encoder_platform_formats_amf *>(encoder.platform_formats.get())) {
       result = disp.make_amf_encode_device(pix_fmt);
     } else if (dynamic_cast<const encoder_platform_formats_vt *>(encoder.platform_formats.get())) {
-      result = disp.make_vt_encode_device(pix_fmt, colorspace.full_range);
+      result = disp.make_vt_encode_device(pix_fmt, vt_capture_full_range);
     }
 
     if (result) {
@@ -6118,7 +6143,8 @@ namespace video {
     params.packetsize = config.packetsize;
     params.critical_fec_percentage = config::stream.pyrowave_critical_fec_percentage;
     params.min_parity_shards = config.pyrowave_min_parity_shards;
-    params.critical_fec = params.critical_fec_percentage > 0;
+    params.direct_usb = config.direct_usb;
+    params.critical_fec = !params.direct_usb && params.critical_fec_percentage > 0;
 
     const int maximum_wire_kbps = config.client_requested_bitrate > 0 ? config.client_requested_bitrate : config.bitrate;
     const int audio_control_reserve_kbps = std::max(0, maximum_wire_kbps - config.bitrate);
@@ -6631,6 +6657,8 @@ namespace video {
           return "HEVC"sv;
         case 2:
           return "AV1"sv;
+        case 4:
+          return "ProRes"sv;
         default:
           return "codec"sv;
       }
@@ -7114,7 +7142,11 @@ namespace video {
     const bool supported = pyrowave::host::probe(adapter, detail);
     const auto elapsed = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started);
     if (supported) {
+#ifdef __APPLE__
+      BOOST_LOG(info) << "Found PyroWave encoder [Metal] (probe took "sv << elapsed.count() << " ms)"sv;
+#else
       BOOST_LOG(info) << "Found PyroWave encoder [Vulkan] (probe took "sv << elapsed.count() << " ms)"sv;
+#endif
       return 2;
     }
     BOOST_LOG(info) << "PyroWave is unavailable: "sv << detail;
@@ -7185,6 +7217,7 @@ namespace video {
     const auto previous_active_hevc_mode = active_hevc_mode;
     const auto previous_active_av1_mode = active_av1_mode;
     const auto previous_active_pyrowave_mode = active_pyrowave_mode.load();
+    const auto previous_active_prores_mode = active_prores_mode.load();
     const auto previous_last_ref_frames_invalidation = last_encoder_probe_supported_ref_frames_invalidation;
     const auto previous_last_yuv444_for_codec = last_encoder_probe_supported_yuv444_for_codec;
     auto previous_encoder = chosen_encoder;
@@ -7193,6 +7226,7 @@ namespace video {
       active_hevc_mode = previous_active_hevc_mode;
       active_av1_mode = previous_active_av1_mode;
       active_pyrowave_mode = previous_active_pyrowave_mode;
+      active_prores_mode = previous_active_prores_mode;
       last_encoder_probe_supported_ref_frames_invalidation = previous_last_ref_frames_invalidation;
       last_encoder_probe_supported_yuv444_for_codec = previous_last_yuv444_for_codec;
     });
@@ -7435,6 +7469,15 @@ namespace video {
 
     // PyroWave does not use the selected encoder, only the capture adapter it validated on.
     active_pyrowave_mode = probe_pyrowave(successful_probe_adapter ? successful_probe_adapter : required_adapter);
+#ifdef __APPLE__
+    const bool prores_hw = (&encoder == &videotoolbox) && platf::vt::supports_hardware_prores();
+    active_prores_mode = prores_hw ? 2 : 1;
+    if (prores_hw) {
+      BOOST_LOG(info) << "Found hardware Apple ProRes 422 encoder: prores_vt [videotoolbox]"sv;
+    }
+#else
+    active_prores_mode = 1;
+#endif
 
     const bool hevc_passed = encoder.hevc[encoder_t::PASSED];
     const bool hevc_hdr_supported = encoder.hevc[encoder_t::DYNAMIC_RANGE];
@@ -7488,6 +7531,7 @@ namespace video {
       .hevc_mode = active_hevc_mode,
       .av1_mode = active_av1_mode,
       .pyrowave_mode = active_pyrowave_mode.load(),
+      .prores_mode = active_prores_mode.load(),
       .yuv444_for_codec = last_encoder_probe_supported_yuv444_for_codec,
     };
     update_probe_cache(

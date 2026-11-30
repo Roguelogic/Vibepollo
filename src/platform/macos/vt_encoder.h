@@ -150,6 +150,21 @@ namespace platf::vt {
   hardware_spec_t hardware_spec();
 
   /**
+   * @brief Check whether Apple Silicon hardware ProRes 422 encoding is available.
+   */
+  bool supports_hardware_prores();
+
+  /**
+   * @brief Map a ProRes profile index (0=Proxy, 1=LT, 2=422) to its CoreMedia codec type.
+   */
+  CMVideoCodecType prores_codec_type(int profile);
+
+  /**
+   * @brief Return whether a CoreMedia codec type is an Apple ProRes 422 variant.
+   */
+  bool is_prores_codec(CMVideoCodecType codec);
+
+  /**
    * @brief Return the active VideoToolbox session's runtime pipeline spec, or `active=false` when idle.
    */
   runtime_spec_t current_runtime_spec();
