@@ -84,6 +84,7 @@ namespace platf {
       CGPoint start;
       CGPoint last;
       std::chrono::steady_clock::time_point down_time;
+      std::chrono::steady_clock::time_point last_update_time {};
     };
 
     static constexpr double TOUCH_SLOP = 6.0;
@@ -453,6 +454,22 @@ namespace platf {
       post_mouse_event(kCGEventLeftMouseUp, kCGMouseButtonLeft, location, tap_count);
     }
 
+    void restore_cursor_if_hidden_by_cancelled_touch(const bool should_restore) {
+      if (!should_restore || !macos_input) {
+        return;
+      }
+      bool has_saved = false;
+      CGPoint saved_pt {};
+      {
+        std::lock_guard lock(macos_input->cursor_mutex);
+        if (macos_input->cursor.has_saved_trackpad_cursor) {
+          saved_pt = macos_input->cursor.saved_trackpad_cursor;
+          has_saved = true;
+        }
+      }
+      restore_cursor_from_touch(macos_input, has_saved ? &saved_pt : nullptr);
+    }
+
     void touch_release() {
       if (touch_mode_ == contact_mode_e::dragging) {
         post_mouse_event(kCGEventLeftMouseUp, kCGMouseButtonLeft, last_location, 1);
@@ -462,6 +479,7 @@ namespace platf {
       touch_mode_ = contact_mode_e::idle;
       touch_caught_momentum = false;
       two_finger_tap_candidate = false;
+      touch_hid_cursor_on_down = false;
       touch_points.clear();
     }
 
@@ -527,6 +545,7 @@ namespace platf {
     contact_mode_e touch_mode_ {contact_mode_e::idle};
     bool touch_caught_momentum {};
     bool two_finger_tap_candidate {};
+    bool touch_hid_cursor_on_down {};
     std::chrono::steady_clock::time_point two_finger_down_time {};
     macos_input_policy::palm_rejection_tracker_t palm_rejection {};
     int tap_count {1};
@@ -851,13 +870,18 @@ namespace platf {
       case LI_TOUCH_EVENT_CANCEL:
         touch_points.erase(touch.pointerId);
         if (touch_points.empty()) {
+          const bool should_restore = touch_hid_cursor_on_down;
           touch_release();
+          restore_cursor_if_hidden_by_cancelled_touch(should_restore);
         }
         return;
-      case LI_TOUCH_EVENT_CANCEL_ALL:
+      case LI_TOUCH_EVENT_CANCEL_ALL: {
+        const bool should_restore = touch_hid_cursor_on_down;
         touch_release();
         palm_rejection.reset();
+        restore_cursor_if_hidden_by_cancelled_touch(should_restore);
         return;
+      }
       case LI_TOUCH_EVENT_DOWN:
       case LI_TOUCH_EVENT_UP:
       case LI_TOUCH_EVENT_MOVE:
@@ -878,11 +902,28 @@ namespace platf {
 
     switch (touch.eventType) {
       case LI_TOUCH_EVENT_DOWN: {
+        if (!touch_points.empty()) {
+          for (auto it = touch_points.begin(); it != touch_points.end();) {
+            if ((now - it->second.last_update_time) > 4s) {
+              it = touch_points.erase(it);
+            } else {
+              ++it;
+            }
+          }
+          if (touch_points.empty()) {
+            touch_release();
+          }
+        }
+        const bool was_empty = touch_points.empty();
+        if (was_empty) {
+          const bool was_already_suppressed = macos_input->cursor_restore_bridge &&
+                                              macos_input->cursor_restore_bridge->cursor_suppressed.load(std::memory_order_acquire);
+          touch_hid_cursor_on_down = !was_already_suppressed;
+        }
         suppress_cursor_for_touch(macos_input);
         const bool was_fast_mom = (current_scroll_momentum_speed(macos_input) >= 90.0);
         cancel_scroll_momentum(macos_input);
-        const bool was_empty = touch_points.empty();
-        touch_points[touch.pointerId] = {location, location, now};
+        touch_points[touch.pointerId] = {location, location, now, now};
 
         if (was_empty) {
           touch_caught_momentum = was_fast_mom;
@@ -909,6 +950,7 @@ namespace platf {
         const double delta_x = location.x - point->second.last.x;
         const double delta_y = location.y - point->second.last.y;
         point->second.last = location;
+        point->second.last_update_time = now;
 
         if (two_finger_tap_candidate) {
           if (std::hypot(location.x - point->second.start.x, location.y - point->second.start.y) <= TOUCH_SLOP) {
@@ -986,6 +1028,7 @@ namespace platf {
           touch_mode_ = contact_mode_e::idle;
           touch_caught_momentum = false;
           two_finger_tap_candidate = false;
+          touch_hid_cursor_on_down = false;
         }
         break;
       }

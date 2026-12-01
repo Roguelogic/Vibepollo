@@ -6,6 +6,8 @@
 
 // standard includes
 #include <atomic>
+#include <optional>
+#include <string>
 #include <thread>
 
 // local includes
@@ -27,15 +29,23 @@ namespace thread_pool_util {
     std::mutex _lock;
 
     std::atomic_bool _continue;
+    std::string _thread_name {"TaskPool::worker"};
+    std::optional<platf::thread_priority_e> _priority;
 
   public:
     ThreadPool():
         _continue {false} {
     }
 
-    explicit ThreadPool(int threads):
+    explicit ThreadPool(
+      int threads,
+      std::string thread_name = "TaskPool::worker",
+      std::optional<platf::thread_priority_e> priority = std::nullopt
+    ):
         _thread(threads),
-        _continue {true} {
+        _continue {true},
+        _thread_name {std::move(thread_name)},
+        _priority {priority} {
       for (auto &t : _thread) {
         t = std::thread(&ThreadPool::_main, this);
       }
@@ -59,6 +69,14 @@ namespace thread_pool_util {
       return future;
     }
 
+    template<class Function, class... Args>
+    void post(Function &&newTask, Args &&...args) {
+      std::lock_guard lg(_lock);
+      TaskPool::post(std::forward<Function>(newTask), std::forward<Args>(args)...);
+
+      _cv.notify_one();
+    }
+
     void pushDelayed(std::pair<__time_point, __task> &&task) {
       std::lock_guard lg(_lock);
 
@@ -75,7 +93,13 @@ namespace thread_pool_util {
       return future;
     }
 
-    void start(int threads) {
+    void start(
+      int threads,
+      std::string thread_name = "TaskPool::worker",
+      std::optional<platf::thread_priority_e> priority = std::nullopt
+    ) {
+      _thread_name = std::move(thread_name);
+      _priority = priority;
       _continue.store(true, std::memory_order_release);
 
       _thread.resize(threads);
@@ -94,13 +118,19 @@ namespace thread_pool_util {
 
     void join() {
       for (auto &t : _thread) {
-        t.join();
+        if (t.joinable()) {
+          t.join();
+        }
       }
+      _thread.clear();
     }
 
   public:
     void _main() {
-      platf::set_thread_name("TaskPool::worker");
+      platf::set_thread_name(_thread_name);
+      if (_priority) {
+        platf::adjust_thread_priority(*_priority);
+      }
       while (_continue.load(std::memory_order_acquire)) {
         if (auto task = this->pop()) {
           (*task)->run();

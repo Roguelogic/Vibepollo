@@ -182,6 +182,16 @@ sunshine_add_test_target(
     LINK_LIBRARIES GTest::gtest sunshine_test_nanors_headers
 )
 
+sunshine_add_test_target(
+    NAME test_fast_thread_pool
+    CATEGORY fast
+    TEST_SOURCES
+        "${CMAKE_CURRENT_LIST_DIR}/tests_main.cpp"
+        "${CMAKE_CURRENT_LIST_DIR}/unit/test_thread_pool.cpp"
+    INCLUDE_DIRECTORIES "${OPENSSL_INCLUDE_DIR}"
+    LINK_LIBRARIES GTest::gtest Threads::Threads nlohmann_json::nlohmann_json Boost::asio Boost::process Boost::log Boost::format sunshine_test_moonlight_headers
+)
+
 # --- Component C++ tests ---
 sunshine_add_test_target(
     NAME test_component_crypto_compat

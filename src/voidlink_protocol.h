@@ -5,6 +5,7 @@
 #pragma once
 
 #include <bit>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <string_view>
@@ -92,6 +93,71 @@ namespace input::voidlink {
            phase == mac_gesture_change ||
            phase == mac_gesture_end ||
            phase == mac_gesture_cancel;
+  }
+
+  inline float read_netfloat(const netfloat &f) noexcept {
+    const std::uint32_t bits = static_cast<std::uint32_t>(f[0]) |
+                               (static_cast<std::uint32_t>(f[1]) << 8) |
+                               (static_cast<std::uint32_t>(f[2]) << 16) |
+                               (static_cast<std::uint32_t>(f[3]) << 24);
+    return std::bit_cast<float>(bits);
+  }
+
+  inline void write_netfloat(netfloat &f, const float value) noexcept {
+    const auto bits = std::bit_cast<std::uint32_t>(value);
+    f[0] = static_cast<std::uint8_t>(bits & 0xFFu);
+    f[1] = static_cast<std::uint8_t>((bits >> 8) & 0xFFu);
+    f[2] = static_cast<std::uint8_t>((bits >> 16) & 0xFFu);
+    f[3] = static_cast<std::uint8_t>((bits >> 24) & 0xFFu);
+  }
+
+  // Coalesce consecutive `mac_gesture_change` scroll deltas while strictly
+  // preserving `begin`/`end`/`cancel` phase boundaries.
+  inline bool coalesce_mac_scroll_change(
+    mac_trackpad_scroll_packet_t &dest,
+    const mac_trackpad_scroll_packet_t &src
+  ) noexcept {
+    if (dest.phase != mac_gesture_change || src.phase != mac_gesture_change) {
+      return false;
+    }
+    const float dx_dest = read_netfloat(dest.deltaX);
+    const float dy_dest = read_netfloat(dest.deltaY);
+    const float dx_src = read_netfloat(src.deltaX);
+    const float dy_src = read_netfloat(src.deltaY);
+    if (!std::isfinite(dx_dest) || !std::isfinite(dy_dest) ||
+        !std::isfinite(dx_src) || !std::isfinite(dy_src)) {
+      return false;
+    }
+    const float dx_sum = dx_dest + dx_src;
+    const float dy_sum = dy_dest + dy_src;
+    if (!std::isfinite(dx_sum) || !std::isfinite(dy_sum)) {
+      return false;
+    }
+    write_netfloat(dest.deltaX, dx_sum);
+    write_netfloat(dest.deltaY, dy_sum);
+    return true;
+  }
+
+  // Coalesce consecutive `mac_gesture_change` magnify deltas while strictly
+  // preserving `begin`/`end`/`cancel` phase boundaries.
+  inline bool coalesce_mac_magnify_change(
+    mac_trackpad_gesture_packet_t &dest,
+    const mac_trackpad_gesture_packet_t &src
+  ) noexcept {
+    if (dest.phase != mac_gesture_change || src.phase != mac_gesture_change) {
+      return false;
+    }
+    const float amount_dest = read_netfloat(dest.amount);
+    const float amount_src = read_netfloat(src.amount);
+    if (!std::isfinite(amount_dest) || !std::isfinite(amount_src)) {
+      return false;
+    }
+    const float amount_sum = amount_dest + amount_src;
+    if (!std::isfinite(amount_sum)) {
+      return false;
+    }
+    write_netfloat(dest.amount, amount_sum);
+    return true;
   }
 
   // Preserves azimuth rotation on non-Pro Apple Pencils (which report constant 0 roll on iPadOS 17.5+)

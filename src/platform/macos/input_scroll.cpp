@@ -169,31 +169,16 @@ namespace platf {
     void update_axis_velocity(
       double &vel,
       std::chrono::steady_clock::time_point &last_axis_time,
+      wheel_scroll_policy::axis_velocity_tracker_t &tracker,
       const std::chrono::steady_clock::time_point now,
       const double delta_px,
-      const bool first_in_gesture,
-      const int sample_count
+      const bool first_in_gesture
     ) {
       if (delta_px == 0.0) {
         return;
       }
-      if (first_in_gesture || last_axis_time.time_since_epoch().count() == 0) {
-        vel = 0.0;
-        last_axis_time = now;
-        return;
-      }
-      const double dt = std::chrono::duration<double>(now - last_axis_time).count();
       last_axis_time = now;
-      if (dt > 0.085) {
-        vel = 0.0;
-        return;
-      }
-      const double inst_v = std::clamp(delta_px / std::max(dt, 0.0075), -8000.0, 8000.0);
-      if (sample_count <= 2 || vel == 0.0 || vel * inst_v < 0.0) {
-        vel = inst_v;
-      } else {
-        vel = 0.55 * inst_v + 0.45 * vel;
-      }
+      vel = tracker.push(now, delta_px, first_in_gesture);
     }
 
     void flush_pending_drag_locked(scroll_engine_state_t &s, scroll_emit_batch_t &batch) noexcept {
@@ -299,8 +284,8 @@ namespace platf {
         ++s.sample_count;
         s.gesture_abs_y += std::abs(delta_y_px);
         s.gesture_abs_x += std::abs(delta_x_px);
-        update_axis_velocity(s.vy, s.last_y_event, now, delta_y_px, starting, s.sample_count);
-        update_axis_velocity(s.vx, s.last_x_event, now, delta_x_px, starting, s.sample_count);
+        update_axis_velocity(s.vy, s.last_y_event, s.vel_tracker_y, now, delta_y_px, starting);
+        update_axis_velocity(s.vx, s.last_x_event, s.vel_tracker_x, now, delta_x_px, starting);
         s.target_y += delta_y_px;
         s.target_x += delta_x_px;
         flush_pending_drag_locked(s, batch);

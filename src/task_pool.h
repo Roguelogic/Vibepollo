@@ -64,9 +64,9 @@ namespace task_pool_util {
     };
 
   protected:
+    std::mutex _task_mutex;
     std::deque<__task> _tasks;
     std::vector<std::pair<__time_point, __task>> _timer_tasks;
-    std::mutex _task_mutex;
 
   public:
     TaskPool() = default;
@@ -102,6 +102,21 @@ namespace task_pool_util {
       _tasks.emplace_back(toRunnable(std::move(task)));
 
       return future;
+    }
+
+    /**
+     * @brief Enqueue a fire-and-forget task without allocating a packaged_task/future shared state.
+     */
+    template<class Function, class... Args>
+    void post(Function &&newTask, Args &&...args) {
+      static_assert(std::is_invocable_v<Function, Args &&...>, "arguments don't match the function");
+
+      auto bind = [task = std::forward<Function>(newTask), tuple_args = std::make_tuple(std::forward<Args>(args)...)]() mutable {
+        std::apply(task, std::move(tuple_args));
+      };
+
+      std::lock_guard<std::mutex> lg(_task_mutex);
+      _tasks.emplace_back(toRunnable(std::move(bind)));
     }
 
     void pushDelayed(std::pair<__time_point, __task> &&task) {
@@ -200,6 +215,14 @@ namespace task_pool_util {
       }
 
       return false;
+    }
+
+    void clear_timers() {
+      std::vector<std::pair<__time_point, __task>> pending;
+      {
+        std::lock_guard lg(_task_mutex);
+        pending.swap(_timer_tasks);
+      }
     }
 
     std::optional<std::pair<__time_point, __task>> pop(task_id_t task_id) {

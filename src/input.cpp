@@ -115,6 +115,11 @@ namespace input {
   // until the host receives the release, including during session cleanup.
   static std::array<input_t *, BUTTON_X2 + 1> mouse_press_owner {};
 
+  // Dedicated single-threaded worker for all host input dispatch and input timers,
+  // isolated from background task_pool housekeeping (e.g. 60s update::periodic())
+  // and elevated to QOS_CLASS_USER_INTERACTIVE on macOS.
+  static thread_pool_util::ThreadPool input_task_pool;
+
   static platf::input_t platf_input;
   class platform_mouse_backend_t: public mouse_input::backend_t {
   public:
@@ -163,7 +168,7 @@ namespace input {
 
     ~gamepad_t() {
       if (id >= 0) {
-        task_pool.push([id = this->id]() {
+        input_task_pool.post([id = this->id]() {
           free_gamepad(platf_input, id);
         });
       }
@@ -214,11 +219,11 @@ namespace input {
     ++gamepad.back_timeout_generation;
     ++gamepad.home_release_generation;
     if (gamepad.home_release_id) {
-      task_pool.cancel(gamepad.home_release_id);
+      input_task_pool.cancel(gamepad.home_release_id);
       gamepad.home_release_id = nullptr;
     }
     if (gamepad.back_timeout_id) {
-      task_pool.cancel(gamepad.back_timeout_id);
+      input_task_pool.cancel(gamepad.back_timeout_id);
       gamepad.back_timeout_id = nullptr;
     }
     if (gamepad.id >= 0) {
@@ -904,7 +909,7 @@ namespace input {
         mouse_press_owner[BUTTON_LEFT] = nullptr;
       };
 
-      input->mouse_left_button_timeout = task_pool.pushDelayed(std::move(f), 10ms).task_id;
+      input->mouse_left_button_timeout = input_task_pool.pushDelayed(std::move(f), 10ms).task_id;
 
       return;
     }
@@ -1062,7 +1067,7 @@ namespace input {
     native_repeat = platf::keyboard_uses_native_repeat(platf_input, host.key);
 #endif
     if (!native_repeat) send_key_and_modifiers(held, input->shortcutFlags);
-    input->key_press_repeat_id = task_pool.pushDelayed(repeat_key, config::input.key_repeat_period, input, key_code).task_id;
+    input->key_press_repeat_id = input_task_pool.pushDelayed(repeat_key, config::input.key_repeat_period, input, key_code).task_id;
   }
 
   bool passthrough_guide_key(input_t &input, uint16_t key_code, bool release, bool guide_press_allowed = true) {
@@ -1106,7 +1111,7 @@ namespace input {
         return;
       }
       if (input->repeating_key == key_code) {
-        task_pool.cancel(input->key_press_repeat_id);
+        input_task_pool.cancel(input->key_press_repeat_id);
         input->key_press_repeat_id = nullptr;
       }
       release_key(it->second);
@@ -1158,7 +1163,7 @@ namespace input {
       send_key_and_modifiers(held, input->shortcutFlags);
     }
     refresh_shortcut_flags(*input);
-    task_pool.cancel(input->key_press_repeat_id);
+    input_task_pool.cancel(input->key_press_repeat_id);
     input->key_press_repeat_id = nullptr;
     input->repeating_key = key_code;
     bool native_repeat = false;
@@ -1173,7 +1178,7 @@ namespace input {
     native_repeat = (key_code == 0x14 || key_code == 0x15 || key_code == 0xFF);
 #endif
     if (!native_repeat && config::input.key_repeat_delay.count() > 0) {
-      input->key_press_repeat_id = task_pool.pushDelayed(repeat_key, config::input.key_repeat_delay, input, key_code).task_id;
+      input->key_press_repeat_id = input_task_pool.pushDelayed(repeat_key, config::input.key_repeat_delay, input, key_code).task_id;
     }
   }
 
@@ -1818,7 +1823,7 @@ namespace input {
 
             gamepad.synthetic_home_down = true;
             send_gamepad_state(gamepad);
-            if (gamepad.home_release_id) task_pool.cancel(gamepad.home_release_id);
+            if (gamepad.home_release_id) input_task_pool.cancel(gamepad.home_release_id);
             const auto release_generation = ++gamepad.home_release_generation;
             auto release = [input, controller, release_generation]() {
               auto &gamepad = input->gamepads[controller];
@@ -1829,14 +1834,14 @@ namespace input {
             };
             // The shared input worker must continue servicing mouse, keyboard,
             // controller packets and disconnects throughout the Home pulse.
-            gamepad.home_release_id = task_pool.pushDelayed(std::move(release), 100ms).task_id;
+            gamepad.home_release_id = input_task_pool.pushDelayed(std::move(release), 100ms).task_id;
           };
 
-          gamepad.back_timeout_id = task_pool.pushDelayed(std::move(f), config::input.back_button_timeout).task_id;
+          gamepad.back_timeout_id = input_task_pool.pushDelayed(std::move(f), config::input.back_button_timeout).task_id;
         }
       } else if (gamepad.back_timeout_id) {
         ++gamepad.back_timeout_generation;
-        task_pool.cancel(gamepad.back_timeout_id);
+        input_task_pool.cancel(gamepad.back_timeout_id);
         gamepad.back_timeout_id = nullptr;
       }
     }
@@ -2049,6 +2054,24 @@ namespace input {
     return batch_result_e::batched;
   }
 
+  batch_result_e batch(
+    input::voidlink::mac_trackpad_scroll_packet_t *dest,
+    input::voidlink::mac_trackpad_scroll_packet_t *src
+  ) {
+    return input::voidlink::coalesce_mac_scroll_change(*dest, *src) ?
+             batch_result_e::batched :
+             batch_result_e::terminate_batch;
+  }
+
+  batch_result_e batch(
+    input::voidlink::mac_trackpad_gesture_packet_t *dest,
+    input::voidlink::mac_trackpad_gesture_packet_t *src
+  ) {
+    return input::voidlink::coalesce_mac_magnify_change(*dest, *src) ?
+             batch_result_e::batched :
+             batch_result_e::terminate_batch;
+  }
+
   /**
    * @brief Batch two controller touch messages.
    * @param dest The original packet to batch into.
@@ -2151,6 +2174,16 @@ namespace input {
         return batch(
           reinterpret_cast<input::voidlink::pen_barrel_roll_packet_t *>(dest),
           reinterpret_cast<input::voidlink::pen_barrel_roll_packet_t *>(src)
+        );
+      case input::voidlink::mac_scroll_magic:
+        return batch(
+          reinterpret_cast<input::voidlink::mac_trackpad_scroll_packet_t *>(dest),
+          reinterpret_cast<input::voidlink::mac_trackpad_scroll_packet_t *>(src)
+        );
+      case input::voidlink::mac_magnify_magic:
+        return batch(
+          reinterpret_cast<input::voidlink::mac_trackpad_gesture_packet_t *>(dest),
+          reinterpret_cast<input::voidlink::mac_trackpad_gesture_packet_t *>(src)
         );
       case SS_CONTROLLER_TOUCH_MAGIC:
         return batch((PSS_CONTROLLER_TOUCH_PACKET) dest, (PSS_CONTROLLER_TOUCH_PACKET) src);
@@ -2328,7 +2361,7 @@ namespace input {
       }
     }
 
-    task_pool.push(passthrough_next_message, std::move(input));
+    input_task_pool.post(passthrough_next_message, std::move(input));
   }
 
   void update_guide_button_permissions(const std::shared_ptr<input_t> &input, const crypto::PERM &permission) {
@@ -2355,7 +2388,7 @@ namespace input {
       }
     }
     if (schedule_input_task) {
-      task_pool.push(passthrough_next_message, input);
+      input_task_pool.post(passthrough_next_message, input);
     }
   }
 
@@ -2374,7 +2407,7 @@ namespace input {
       schedule_worker = geometry::request_serialized_worker_wake(input->input_queue_task_scheduled);
     }
     if (schedule_worker) {
-      task_pool.push(passthrough_next_message, input);
+      input_task_pool.post(passthrough_next_message, input);
     }
     return true;
   }
@@ -2488,7 +2521,7 @@ namespace input {
       schedule_input_task = geometry::request_serialized_worker_wake(input->input_queue_task_scheduled);
     }
     if (schedule_input_task) {
-      task_pool.push(passthrough_next_message, input);
+      input_task_pool.post(passthrough_next_message, input);
     }
   }
 
@@ -2503,9 +2536,9 @@ namespace input {
 #endif
 
   void perform_reset_cleanup(const std::shared_ptr<input_t> &input) {
-    task_pool.cancel(input->key_press_repeat_id);
+    input_task_pool.cancel(input->key_press_repeat_id);
     input->key_press_repeat_id = nullptr;
-    task_pool.cancel(input->mouse_left_button_timeout);
+    input_task_pool.cancel(input->mouse_left_button_timeout);
     input->mouse_left_button_timeout = nullptr;
     for (int x = 1; x < mouse_press.size(); ++x) {
       if (mouse_press_owner[x] == input.get()) {
@@ -2555,12 +2588,25 @@ namespace input {
 
     // Finish any in-flight packet on the single input worker, then release.
     // No producer may enqueue another press after the queue is sealed above.
-    task_pool.push(perform_reset_cleanup, input);
+    input_task_pool.post(perform_reset_cleanup, input);
   }
 
   class deinit_t: public platf::deinit_t {
   public:
     ~deinit_t() override {
+      input_task_pool.clear_timers();
+      input_task_pool.stop();
+      input_task_pool.join();
+      // A worker task running between clear_timers() and stop()/join() could have
+      // scheduled a new future timer (e.g. repeat_key / home_release_id) that
+      // survived join(). Clear timers again after the worker joins and synchronously
+      // drain any cleanup tasks posted by their destructors (e.g. ~gamepad_t())
+      // while platf_input and input_task_pool are still live.
+      input_task_pool.clear_timers();
+      while (auto task = input_task_pool.pop()) {
+        (*task)->run();
+      }
+      input_task_pool.clear_timers();
       mouse_controller.reset();
       mouse_backend.reset();
       platf_input.reset();
@@ -2571,6 +2617,7 @@ namespace input {
     platf_input = platf::input();
     mouse_backend = std::make_unique<platform_mouse_backend_t>(platf_input);
     mouse_controller = std::make_unique<mouse_input::controller_t>(*mouse_backend);
+    input_task_pool.start(1, "Input::worker", platf::thread_priority_e::critical);
 
     return std::make_unique<deinit_t>();
   }
@@ -2600,13 +2647,13 @@ namespace input {
     start_input_geometry_refresh(input);
 
     // Workaround to ensure new frames will be captured when a client connects
-    task_pool.pushDelayed([]() {
+    input_task_pool.pushDelayed([]() {
       if (mouse_controller) {
         mouse_controller->move_relative({1, 1});
         mouse_controller->move_relative({-1, -1});
       }
     },
-                          100ms);
+                                100ms);
 
     return input;
   }

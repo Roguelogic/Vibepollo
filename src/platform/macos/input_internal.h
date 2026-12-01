@@ -18,6 +18,7 @@
 #include "src/platform/common.h"
 #include "src/platform/macos/cf_guard.h"
 #include "src/platform/macos/palm_rejection.h"
+#include "src/platform/macos/wheel_scroll.h"
 #include "src/utility.h"
 
 namespace platf {
@@ -60,10 +61,14 @@ namespace platf {
     std::chrono::steady_clock::time_point last_y_event {};
     std::chrono::steady_clock::time_point mom_start_time {};
     std::chrono::steady_clock::time_point next_mom_tick {};
+    wheel_scroll_policy::axis_velocity_tracker_t vel_tracker_x {};
+    wheel_scroll_policy::axis_velocity_tracker_t vel_tracker_y {};
 
     void clear_velocity() noexcept {
       vx = 0.0;
       vy = 0.0;
+      vel_tracker_x.reset();
+      vel_tracker_y.reset();
     }
 
     void reset_momentum() noexcept {

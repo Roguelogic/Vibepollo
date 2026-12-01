@@ -5,7 +5,10 @@
 #include "../tests_common.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
+#include <deque>
+#include <limits>
 
 extern "C" {
 #include <moonlight-common-c/src/Input.h>
@@ -244,4 +247,145 @@ TEST(VoidLinkPencilConsistency, RollProbeAndModeAndHdHookFilterBehaveConsistentl
   EXPECT_EQ(transport.pen(input::geometry::contact_event_e::move, true), input::geometry::contact_result_e::suppress);
   EXPECT_EQ(transport.pen(input::geometry::contact_event_e::up, true), input::geometry::contact_result_e::suppress);
   EXPECT_EQ(transport.pen(input::geometry::contact_event_e::move, true), input::geometry::contact_result_e::accept);
+}
+
+TEST(VoidLinkMacGestureCoalescing, SumsConsecutiveScrollAndMagnifyChangeDeltasAndPreservesPhaseBoundaries) {
+  auto make_scroll = [](std::uint8_t phase, float dx, float dy) {
+    input::voidlink::mac_trackpad_scroll_packet_t pkt {};
+    pkt.header.magic = input::voidlink::mac_scroll_magic;
+    pkt.phase = phase;
+    input::voidlink::write_netfloat(pkt.deltaX, dx);
+    input::voidlink::write_netfloat(pkt.deltaY, dy);
+    return pkt;
+  };
+  auto make_magnify = [](std::uint8_t phase, float amount) {
+    input::voidlink::mac_trackpad_gesture_packet_t pkt {};
+    pkt.header.magic = input::voidlink::mac_magnify_magic;
+    pkt.phase = phase;
+    input::voidlink::write_netfloat(pkt.amount, amount);
+    return pkt;
+  };
+
+  // Consecutive mac_gesture_change scroll deltas sum accurately (positive, negative, fractional).
+  {
+    auto dest = make_scroll(input::voidlink::mac_gesture_change, 1.5f, -3.25f);
+    const auto src1 = make_scroll(input::voidlink::mac_gesture_change, 2.25f, 1.0f);
+    const auto src2 = make_scroll(input::voidlink::mac_gesture_change, -0.75f, -4.75f);
+    ASSERT_TRUE(input::voidlink::coalesce_mac_scroll_change(dest, src1));
+    ASSERT_TRUE(input::voidlink::coalesce_mac_scroll_change(dest, src2));
+    EXPECT_EQ(dest.phase, input::voidlink::mac_gesture_change);
+    EXPECT_FLOAT_EQ(input::voidlink::read_netfloat(dest.deltaX), 3.0f);
+    EXPECT_FLOAT_EQ(input::voidlink::read_netfloat(dest.deltaY), -7.0f);
+  }
+
+  // Consecutive mac_gesture_change magnify deltas sum accurately.
+  {
+    auto dest = make_magnify(input::voidlink::mac_gesture_change, 0.125f);
+    const auto src1 = make_magnify(input::voidlink::mac_gesture_change, 0.25f);
+    const auto src2 = make_magnify(input::voidlink::mac_gesture_change, -0.0625f);
+    ASSERT_TRUE(input::voidlink::coalesce_mac_magnify_change(dest, src1));
+    ASSERT_TRUE(input::voidlink::coalesce_mac_magnify_change(dest, src2));
+    EXPECT_EQ(dest.phase, input::voidlink::mac_gesture_change);
+    EXPECT_FLOAT_EQ(input::voidlink::read_netfloat(dest.amount), 0.3125f);
+  }
+
+  // Every non-(change, change) phase combination must strictly refuse coalescing and preserve dest.
+  const std::uint8_t all_phases[] = {
+    input::voidlink::mac_gesture_begin,
+    input::voidlink::mac_gesture_change,
+    input::voidlink::mac_gesture_end,
+    input::voidlink::mac_gesture_cancel,
+  };
+  for (const auto p_dest : all_phases) {
+    for (const auto p_src : all_phases) {
+      if (p_dest == input::voidlink::mac_gesture_change && p_src == input::voidlink::mac_gesture_change) {
+        continue;
+      }
+      auto s_dest = make_scroll(p_dest, 4.0f, 5.0f);
+      const auto s_src = make_scroll(p_src, 1.0f, 2.0f);
+      EXPECT_FALSE(input::voidlink::coalesce_mac_scroll_change(s_dest, s_src));
+      EXPECT_FLOAT_EQ(input::voidlink::read_netfloat(s_dest.deltaX), 4.0f);
+      EXPECT_FLOAT_EQ(input::voidlink::read_netfloat(s_dest.deltaY), 5.0f);
+
+      auto m_dest = make_magnify(p_dest, 0.5f);
+      const auto m_src = make_magnify(p_src, 0.25f);
+      EXPECT_FALSE(input::voidlink::coalesce_mac_magnify_change(m_dest, m_src));
+      EXPECT_FLOAT_EQ(input::voidlink::read_netfloat(m_dest.amount), 0.5f);
+    }
+  }
+
+  // Non-finite inputs and overflow-to-infinity must not coalesce or corrupt dest.
+  {
+    const float nan_v = std::numeric_limits<float>::quiet_NaN();
+    const float max_v = std::numeric_limits<float>::max();
+
+    auto s_dest = make_scroll(input::voidlink::mac_gesture_change, 2.0f, 3.0f);
+    EXPECT_FALSE(input::voidlink::coalesce_mac_scroll_change(
+      s_dest, make_scroll(input::voidlink::mac_gesture_change, nan_v, 1.0f)));
+    EXPECT_FLOAT_EQ(input::voidlink::read_netfloat(s_dest.deltaX), 2.0f);
+    EXPECT_FLOAT_EQ(input::voidlink::read_netfloat(s_dest.deltaY), 3.0f);
+
+    auto s_huge = make_scroll(input::voidlink::mac_gesture_change, max_v, 0.0f);
+    EXPECT_FALSE(input::voidlink::coalesce_mac_scroll_change(
+      s_huge, make_scroll(input::voidlink::mac_gesture_change, max_v, 0.0f)));
+    EXPECT_FLOAT_EQ(input::voidlink::read_netfloat(s_huge.deltaX), max_v);
+
+    auto m_dest = make_magnify(input::voidlink::mac_gesture_change, 0.5f);
+    EXPECT_FALSE(input::voidlink::coalesce_mac_magnify_change(
+      m_dest, make_magnify(input::voidlink::mac_gesture_change, nan_v)));
+    EXPECT_FLOAT_EQ(input::voidlink::read_netfloat(m_dest.amount), 0.5f);
+
+    auto m_huge = make_magnify(input::voidlink::mac_gesture_change, max_v);
+    EXPECT_FALSE(input::voidlink::coalesce_mac_magnify_change(
+      m_huge, make_magnify(input::voidlink::mac_gesture_change, max_v)));
+    EXPECT_FLOAT_EQ(input::voidlink::read_netfloat(m_huge.amount), max_v);
+  }
+
+  // Simulate input.cpp's queue batch drain across full gesture lifecycle sequences:
+  // [BEGIN, CHANGE, CHANGE, CHANGE, END, BEGIN, CHANGE, CANCEL, CHANGE]
+  // Only consecutive CHANGE packets inside a gesture coalesce; BEGIN/END/CANCEL stay ordered.
+  {
+    std::deque<input::voidlink::mac_trackpad_scroll_packet_t> queue {
+      make_scroll(input::voidlink::mac_gesture_begin, 1.0f, 2.0f),
+      make_scroll(input::voidlink::mac_gesture_change, 3.0f, 4.0f),
+      make_scroll(input::voidlink::mac_gesture_change, 5.0f, -1.0f),
+      make_scroll(input::voidlink::mac_gesture_change, 2.0f, 3.0f),
+      make_scroll(input::voidlink::mac_gesture_end, 100.0f, -200.0f),
+      make_scroll(input::voidlink::mac_gesture_begin, 0.0f, 0.0f),
+      make_scroll(input::voidlink::mac_gesture_change, 7.0f, 8.0f),
+      make_scroll(input::voidlink::mac_gesture_cancel, 0.0f, 0.0f),
+      make_scroll(input::voidlink::mac_gesture_change, 9.0f, 10.0f),
+    };
+    std::vector<input::voidlink::mac_trackpad_scroll_packet_t> emitted;
+    while (!queue.empty()) {
+      auto head = queue.front();
+      queue.pop_front();
+      while (!queue.empty() && input::voidlink::coalesce_mac_scroll_change(head, queue.front())) {
+        queue.pop_front();
+      }
+      emitted.push_back(head);
+    }
+
+    ASSERT_EQ(emitted.size(), 7u);
+    EXPECT_EQ(emitted[0].phase, input::voidlink::mac_gesture_begin);
+    EXPECT_FLOAT_EQ(input::voidlink::read_netfloat(emitted[0].deltaX), 1.0f);
+    EXPECT_FLOAT_EQ(input::voidlink::read_netfloat(emitted[0].deltaY), 2.0f);
+
+    EXPECT_EQ(emitted[1].phase, input::voidlink::mac_gesture_change);
+    EXPECT_FLOAT_EQ(input::voidlink::read_netfloat(emitted[1].deltaX), 10.0f);
+    EXPECT_FLOAT_EQ(input::voidlink::read_netfloat(emitted[1].deltaY), 6.0f);
+
+    EXPECT_EQ(emitted[2].phase, input::voidlink::mac_gesture_end);
+    EXPECT_FLOAT_EQ(input::voidlink::read_netfloat(emitted[2].deltaX), 100.0f);
+    EXPECT_FLOAT_EQ(input::voidlink::read_netfloat(emitted[2].deltaY), -200.0f);
+
+    EXPECT_EQ(emitted[3].phase, input::voidlink::mac_gesture_begin);
+    EXPECT_EQ(emitted[4].phase, input::voidlink::mac_gesture_change);
+    EXPECT_FLOAT_EQ(input::voidlink::read_netfloat(emitted[4].deltaX), 7.0f);
+    EXPECT_FLOAT_EQ(input::voidlink::read_netfloat(emitted[4].deltaY), 8.0f);
+    EXPECT_EQ(emitted[5].phase, input::voidlink::mac_gesture_cancel);
+    EXPECT_EQ(emitted[6].phase, input::voidlink::mac_gesture_change);
+    EXPECT_FLOAT_EQ(input::voidlink::read_netfloat(emitted[6].deltaX), 9.0f);
+    EXPECT_FLOAT_EQ(input::voidlink::read_netfloat(emitted[6].deltaY), 10.0f);
+  }
 }
