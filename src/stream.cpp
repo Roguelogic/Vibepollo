@@ -80,8 +80,10 @@ extern "C" {
 #include "uuid.h"
 #include "video_send.h"
 #include "video_adaptive_pacing.h"
+#include "video_fec_encoder.h"
 #include "video_fec_status.h"
 #include "video_pacing_policy.h"
+#include "video_packet_queue.h"
 #ifdef _WIN32
   #include "platform/windows/frame_limiter.h"
   #include "platform/windows/display.h"
@@ -771,6 +773,11 @@ namespace stream {
       // Control thread only: validates and de-duplicates client FEC block reports.
       pacing::fec_report_tracker_t fec_reports;
 
+      // Dynamic loss- and RTT-responsive burst guard for oversized/IDR frames
+      // when explicit pacing options are off.
+      std::mutex burst_guard_mutex;
+      pacing::burst_guard_controller_t burst_guard;
+
       std::unique_ptr<platf::deinit_t> qos;
     } video;
 
@@ -1367,109 +1374,19 @@ namespace stream {
       reed_solomon_release(rs);
     }>;
 
-    struct fec_t {
-      size_t data_shards;
-      size_t nr_shards;
-      size_t percentage;
-
-      size_t blocksize;
-      size_t prefixsize;
-      util::buffer_t<char> shards;
-      util::buffer_t<char> headers;
-      util::buffer_t<uint8_t *> shards_p;
-
-      std::vector<platf::buffer_descriptor_t> payload_buffers;
-
-      char *data(size_t el) {
-        return (char *) shards_p[el];
-      }
-
-      char *prefix(size_t el) {
-        return prefixsize ? &headers[el * prefixsize] : nullptr;
-      }
-
-      size_t size() const {
-        return nr_shards;
-      }
+    // Verify Moonlight video shard layout matches video_fec::shard_layout_t so
+    // overlapped RS parity encodes the exact immutable NV_VIDEO_PACKET and payload
+    // byte columns without racing RTP/fecInfo writes or SS_ENC_VIDEO encryption.
+    inline constexpr video_fec::shard_layout_t video_shard_layout {
+      .header_slice_offset = offsetof(video_packet_raw_t, packet),
+      .header_slice_len = offsetof(NV_VIDEO_PACKET, fecInfo),
+      .payload_slice_offset = sizeof(video_packet_raw_t),
     };
-
-    static fec_t encode(const std::string_view &payload, size_t blocksize, size_t fecpercentage, size_t minparityshards, size_t prefixsize) {
-      auto payload_size = payload.size();
-
-      auto pad = payload_size % blocksize != 0;
-
-      auto aligned_data_shards = payload_size / blocksize;
-      auto data_shards = aligned_data_shards + (pad ? 1 : 0);
-      auto parity_shards = (data_shards * fecpercentage + 99) / 100;
-
-      // increase the FEC percentage for this frame if the parity shard minimum is not met
-      if (parity_shards < minparityshards && fecpercentage != 0) {
-        parity_shards = minparityshards;
-        fecpercentage = (100 * parity_shards) / data_shards;
-
-        BOOST_LOG(verbose) << "Increasing FEC percentage to "sv << fecpercentage << " to meet parity shard minimum"sv << std::endl;
-      }
-
-      auto nr_shards = data_shards + parity_shards;
-
-      // If we need to store a zero-padded data shard, allocate that first to
-      // to keep the shards in order and reduce buffer fragmentation
-      auto parity_shard_offset = pad ? 1 : 0;
-      util::buffer_t<char> shards {(parity_shard_offset + parity_shards) * blocksize};
-      util::buffer_t<uint8_t *> shards_p {nr_shards};
-      std::vector<platf::buffer_descriptor_t> payload_buffers;
-      payload_buffers.reserve(2);
-
-      // Point into the payload buffer for all except the final padded data shard
-      auto next = std::begin(payload);
-      for (auto x = 0; x < aligned_data_shards; ++x) {
-        shards_p[x] = (uint8_t *) next;
-        next += blocksize;
-      }
-      payload_buffers.emplace_back(std::begin(payload), aligned_data_shards * blocksize);
-
-      // If the last data shard needs to be zero-padded, we must use the shards buffer
-      if (pad) {
-        shards_p[aligned_data_shards] = (uint8_t *) &shards[0];
-
-        // GCC doesn't figure out that std::copy_n() can be replaced with memcpy() here
-        // and ends up compiling a horribly slow element-by-element copy loop, so we
-        // help it by using memcpy()/memset() directly.
-        auto copy_len = std::min<size_t>(blocksize, std::end(payload) - next);
-        std::memcpy(shards_p[aligned_data_shards], next, copy_len);
-        if (copy_len < blocksize) {
-          // Zero any additional space after the end of the payload
-          std::memset(shards_p[aligned_data_shards] + copy_len, 0, blocksize - copy_len);
-        }
-      }
-
-      // Add a payload buffer describing the shard buffer
-      payload_buffers.emplace_back(std::begin(shards), shards.size());
-
-      if (fecpercentage != 0) {
-        // Point into our allocated buffer for the parity shards
-        for (auto x = 0; x < parity_shards; ++x) {
-          shards_p[data_shards + x] = (uint8_t *) &shards[(parity_shard_offset + x) * blocksize];
-        }
-
-        // packets = parity_shards + data_shards
-        rs_t rs {reed_solomon_new((int) data_shards, (int) parity_shards)};
-
-        reed_solomon_encode(rs.get(), shards_p.begin(), (int) nr_shards, (int) blocksize);
-      }
-
-      return {
-        data_shards,
-        nr_shards,
-        fecpercentage,
-        blocksize,
-        prefixsize,
-        std::move(shards),
-        util::buffer_t<char> {nr_shards * prefixsize},
-        std::move(shards_p),
-        std::move(payload_buffers),
-      };
-    }
+    static_assert(offsetof(video_packet_raw_t, rtp) == 0);
+    static_assert(video_shard_layout.header_slice_offset == 16);
+    static_assert(video_shard_layout.header_slice_len == 12);
+    static_assert(sizeof(NV_VIDEO_PACKET::fecInfo) == 4);
+    static_assert(video_shard_layout.payload_slice_offset == 32);
   }  // namespace fec
 
   /**
@@ -1835,7 +1752,33 @@ namespace stream {
     }
   }
 
+  static void log_burst_guard_event(const pacing::burst_guard_event_t &ev) {
+    if (!ev.changed) {
+      return;
+    }
+    BOOST_LOG(info) << "Dynamic burst guard: "sv << (double(ev.old_bps) / 1'000'000.0)
+                    << " -> "sv << (double(ev.new_bps) / 1'000'000.0)
+                    << " Mbps (batch "sv << ev.batch_packets << " pkts, "sv << ev.reason << ')';
+  }
+
+  static void tick_burst_guard(session_t *session, std::chrono::steady_clock::time_point now) {
+    if (session->video.adaptive_pacing_enabled || session->video.direct_usb || !session->control.peer) {
+      return;
+    }
+    const auto last_sent = last_sent_frame(session);
+    const auto send_failures = session->stats.video_send_failures.load(std::memory_order_relaxed);
+    const auto rtt = std::chrono::milliseconds {session->control.peer->roundTripTime};
+    pacing::burst_guard_event_t ev;
+    {
+      std::lock_guard lg {session->video.burst_guard_mutex};
+      ev = session->video.burst_guard.tick(now, send_failures, last_sent, rtt);
+    }
+    log_burst_guard_event(ev);
+  }
+
   void controlBroadcastThread(control_server_t *server) {
+    auto video_packets = mail::man->queue<video::packet_t>(mail::video_packets);
+
     server->map(packetTypes[IDX_PERIODIC_PING], [](session_t *session, const std::string_view &payload) {
       BOOST_LOG(verbose) << "type [IDX_PERIODIC_PING]"sv;
       if (session->video.adaptive_pacing_enabled) {
@@ -1861,6 +1804,15 @@ namespace stream {
           << "---data---"sv << std::endl
           << util::hex_vec(payload) << std::endl
           << "---end data---"sv;
+        if (report && !session->video.direct_usb) {
+          pacing::burst_guard_event_t ev;
+          {
+            std::lock_guard lg {session->video.burst_guard_mutex};
+            ev = session->video.burst_guard.on_fec_block(
+              std::chrono::steady_clock::now(), report->frame, *last_sent, report->block);
+          }
+          log_burst_guard_event(ev);
+        }
         return;
       }
       if (!report) {
@@ -1942,6 +1894,11 @@ namespace stream {
       // Every PyroWave frame is intra-coded; the next frame already recovers.
       if (session->config.monitor.videoFormat == pyrowave::protocol::BITSTREAM_FORMAT) {
         return;
+      }
+      // Drop any stale non-IDR P-frames already queued for this session so
+      // videoBroadcastThread transmits the upcoming recovery IDR immediately.
+      if (const auto purged = video::packet_queue::purge_non_idr(video_packets, session); purged > 0) {
+        BOOST_LOG(debug) << "Purged " << purged << " stale queued P-frame(s) on IDX_REQUEST_IDR_FRAME";
       }
       session->video.idr_events->raise(true);
     });
@@ -2339,6 +2296,7 @@ namespace stream {
 
             // The sample period (500 ms) is longer than this loop's ENet wait.
             tick_adaptive_pacing(session, now);
+            tick_burst_guard(session, now);
           }
 
           ++pos;
@@ -2565,6 +2523,16 @@ namespace stream {
     std::vector<std::uint8_t> payload_scratch;
     payload_scratch.reserve(512 * 1024);
 
+    // Persistent FEC block workspace and overlapped RS parity encoder reused across all
+    // blocks and frames on this thread (zero per-block heap allocations once warmed up).
+    video_fec::block_workspace_t fec_workspace;
+    std::vector<platf::buffer_descriptor_t> fec_payload_buffers;
+    fec_payload_buffers.reserve(2);
+    video_fec::overlapped_encoder_t fec_encoder {[]() {
+      platf::set_thread_name("stream::videoFec");
+      platf::adjust_thread_priority(platf::thread_priority_e::critical);
+    }};
+
     while (auto packet = packets->pop()) {
       if (shutdown_event->peek()) {
         break;
@@ -2700,9 +2668,19 @@ namespace stream {
         bool enqueued = false;
         if (payload_with_replacements.empty()) {
           if (auto *generic = dynamic_cast<video::packet_raw_generic *>(packet.get())) {
-            enqueued = session->video.direct_usb->enqueue_latest(
-              &raw_header, sizeof(raw_header), std::move(generic->frame_data)
-            );
+            if (generic->external_owner && generic->external_size > 0) {
+              enqueued = session->video.direct_usb->enqueue_latest(
+                &raw_header,
+                sizeof(raw_header),
+                std::move(generic->external_owner),
+                generic->external_data,
+                generic->external_size
+              );
+            } else {
+              enqueued = session->video.direct_usb->enqueue_latest(
+                &raw_header, sizeof(raw_header), std::move(generic->frame_data)
+              );
+            }
           } else {
             std::vector<std::uint8_t> copy(payload.size());
             std::memcpy(copy.data(), payload.data(), payload.size());
@@ -3036,8 +3014,9 @@ namespace stream {
 
         // GFN-style sub-frame burst guard under default settings: keep 0 ms delay on
         // ordinary frames, USB tunnels, and loopback, while spacing oversized frames and
-        // heavy IDR keyframes into smaller 1 ms sub-batches so Wi-Fi AP queues do not
-        // tail-drop recovery keyframes into cascading IDR storms.
+        // heavy IDR keyframes in sub-ms batches (16-24 packets) with loss/RTT-responsive
+        // rate adaptation so Wi-Fi AP queues do not tail-drop recovery keyframes.
+        std::optional<pacing::packet_pace_t> burst_guard_pace;
         bool default_burst_guard_active = false;
         if (!pyrowave_session &&
             !session->video.direct_usb &&
@@ -3050,16 +3029,30 @@ namespace stream {
           const auto ip_header_bytes = session->video.peer.address().is_v6() ? 40u : 20u;
           const auto wire_bytes = blocksize + 38 + ip_header_bytes + 8 +
                                   (session->video.cipher ? sizeof(video_packet_enc_prefix_t) : 0);
-          if (const auto guard_packets = pacing::burst_guard_packets_per_ms(
-                packet->is_idr(), pacing_frame_packets, stream_kbps, payload_blocksize, wire_bytes);
-              guard_packets && *guard_packets < ratecontrol_packets_in_1ms) {
-            ratecontrol_packets_in_1ms = *guard_packets;
+          const auto link_ceiling_bps = std::uint64_t(ratecontrol_packets_in_1ms) * wire_bytes * 8000;
+          std::optional<pacing::burst_guard_plan_t> guard_plan;
+          {
+            std::lock_guard lg {session->video.burst_guard_mutex};
+            guard_plan = session->video.burst_guard.plan_frame(
+              packet->is_idr(),
+              pacing_frame_packets,
+              stream_kbps,
+              payload_blocksize,
+              wire_bytes,
+              link_ceiling_bps,
+              packet_pop_timestamp
+            );
+          }
+          if (guard_plan && guard_plan->rate_bps < link_ceiling_bps) {
+            burst_guard_pace = pacing::packet_pace_t::at_rate(guard_plan->rate_bps, wire_bytes);
+            ratecontrol_packets_in_1ms = guard_plan->batch_packets;
             default_burst_guard_active = true;
           }
         }
 
         const auto ratecontrol_pace = adaptive_pace.value_or(
-          ordinary_group_pace.value_or(pacing::packet_pace_t::fixed(ratecontrol_packets_in_1ms)));
+          burst_guard_pace.value_or(
+            ordinary_group_pace.value_or(pacing::packet_pace_t::fixed(ratecontrol_packets_in_1ms))));
 
         // Send less than 64K in a single batch.
         // On Windows, batches above 64K seem to bypass SO_SNDBUF regardless of its size,
@@ -3094,7 +3087,7 @@ namespace stream {
             return automatic_delay;
           }
           const auto capped_delay = std::chrono::nanoseconds(video_pacing_delay_ns(packets_sent, datagram_size, pacing_ceiling));
-          return (pyrowave_session || adaptive_pace || ordinary_group_pace) ? std::max(automatic_delay, capped_delay) : capped_delay;
+          return (pyrowave_session || adaptive_pace || burst_guard_pace || ordinary_group_pace) ? std::max(automatic_delay, capped_delay) : capped_delay;
         };
 
         // Don't ignore the last ratecontrol group of the previous frame
@@ -3164,21 +3157,40 @@ namespace stream {
             }
           }
 
-          frame_fec_latency_logger.first_point_now();
-          // If video encryption is enabled, we allocate space for the encryption header before each shard
-          auto shards = fec::encode(current_payload, blocksize, fec_block_percentages[blockIndex], min_parity_shards, session->video.cipher ? sizeof(video_packet_enc_prefix_t) : 0);
-          frame_fec_latency_logger.second_point_now_and_log();
+          // Prepare reused FEC buffers and kick off overlapped RS parity encoding before
+          // transmitting data shards 0..data_shards-1 so shard 0 never waits on RS parity.
+          const bool encrypt_video = session->video.cipher.has_value();
+          if (!fec_workspace.prepare(
+                current_payload,
+                blocksize,
+                fec_block_percentages[blockIndex],
+                min_parity_shards,
+                encrypt_video ? sizeof(video_packet_enc_prefix_t) : 0,
+                encrypt_video,
+                fec::video_shard_layout
+              )) {
+            return;
+          }
+          if (fec_workspace.min_parity_raised) {
+            BOOST_LOG(verbose) << "Increasing FEC percentage to "sv << fec_workspace.percentage << " to meet parity shard minimum"sv << std::endl;
+          }
+          fec_workspace.fill_payload_buffers(fec_payload_buffers);
+
+          fec_encoder.begin_parity(fec_workspace);
+          auto fec_wait_guard = util::fail_guard([&]() {
+            fec_encoder.wait_if_busy();
+          });
 
           // Reserve the entire block before any packet can enter the socket.
           // An aborted frame must not reuse sequence numbers already sent.
-          session->video.lowseq = lowseq + shards.size();
+          session->video.lowseq = lowseq + fec_workspace.size();
 
           auto peer_address = session->video.peer.address();
           auto batch_info = platf::batched_send_info_t {
-            shards.headers.begin(),
-            shards.prefixsize,
-            shards.payload_buffers,
-            shards.blocksize,
+            fec_workspace.prefix_base(),
+            fec_workspace.prefixsize,
+            fec_payload_buffers,
+            fec_workspace.blocksize,
             0,
             0,
             (uintptr_t) sock.native_handle(),
@@ -3190,151 +3202,204 @@ namespace stream {
 
           size_t next_shard_to_send = 0;
 
-          // set FEC info now that we know for sure what our percentage will be for this frame
-          for (auto x = 0; x < shards.size(); ++x) {
-            auto *inspect = (video_packet_raw_t *) shards.data(x);
+          auto encrypt_shard_if_needed = [&](std::size_t x, const video_packet_raw_t *plaintext_shard) {
+            if (!session->video.cipher) {
+              return;
+            }
+            // We use the deterministic IV construction algorithm specified in NIST SP 800-38D
+            // Section 8.2.1. The sequence number is our "invocation" field and the 'V' in the
+            // high bytes is the "fixed" field. Because each client provides their own unique
+            // key, our values in the fixed field need only uniquely identify each independent
+            // use of the client's key with AES-GCM in our code.
+            //
+            // The IV counter is 64 bits long which allows for 2^64 encrypted video packets
+            // to be sent to each client before the IV repeats.
+            std::copy_n((uint8_t *) &session->video.gcm_iv_counter, sizeof(session->video.gcm_iv_counter), std::begin(iv));
+            iv[11] = 'V';  // Video stream
+            session->video.gcm_iv_counter++;
+
+            // For data shards, wire_data_mut(x) points into encrypted_data_buf so plaintext
+            // bytes read concurrently by the RS parity worker are never mutated.
+            // For parity shards (sent after finish_parity), encryption happens in place.
+            auto *prefix = (video_packet_enc_prefix_t *) fec_workspace.prefix(x);
+            prefix->frameNumber = (std::uint32_t) packet->frame_index();
+            std::copy(std::begin(iv), std::end(iv), prefix->iv);
+            session->video.cipher->encrypt(
+              std::string_view {reinterpret_cast<const char *>(plaintext_shard), fec_workspace.blocksize},
+              prefix->tag,
+              reinterpret_cast<uint8_t *>(fec_workspace.wire_data_mut(x)),
+              &iv
+            );
+          };
+
+          auto flush_send_batch = [&](std::size_t batch_end_inclusive) {
+            if (send_cancelled()) {
+              throw video_send_failed_t {true, unsigned(blockIndex), 0};
+            }
+            // Do pacing within the frame.
+            // Also trigger pacing before the first send_batch() of the frame
+            // to account for the last send_batch() of the previous frame.
+            if (pacing_ceiling > 0 || ratecontrol_group_packets_sent >= ratecontrol_packets_in_1ms ||
+                ratecontrol_frame_packets_sent == 0) {
+              auto due = ratecontrol_frame_start + frame_pacing_delay(ratecontrol_frame_packets_sent);
+
+              auto now = std::chrono::steady_clock::now();
+              if (now < due) {
+                auto sleep_time = due - now;
+                ratecontrol_sleep_logger.collect_and_log(std::chrono::duration<double, std::milli>(sleep_time).count());
+                const auto sleep_start = std::chrono::steady_clock::now();
+                if (pacing_ceiling > 0) {
+                  if (!wait_for_video_pacing(due, [] { return std::chrono::steady_clock::now(); },
+                        [&](auto delay) { timer->sleep_for(delay); }, send_cancelled)) {
+                    throw video_send_failed_t {true, unsigned(blockIndex), 0};
+                  }
+                } else {
+                  timer->sleep_for(sleep_time);
+                }
+                if (burst_first_send) {
+                  burst_sleep_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - sleep_start).count();
+                }
+              } else {
+                ratecontrol_late_logger.collect_and_log(std::chrono::duration<double, std::milli>(now - due).count());
+              }
+
+              ratecontrol_group_packets_sent = 0;
+            }
+
+            size_t current_batch_size = batch_end_inclusive - next_shard_to_send + 1;
+            ratecontrol_batch_packets_logger.collect_and_log((double) current_batch_size);
+            batch_info.block_offset = next_shard_to_send;
+            batch_info.block_count = current_batch_size;
+
+            frame_send_batch_latency_logger.first_point_now();
+            const auto send_start = std::chrono::steady_clock::now();
+            if (!burst_first_send) {
+              burst_first_send = send_start;
+            }
+            if (session->video.direct_usb) {
+              std::vector<char> batch;
+              batch.reserve(current_batch_size * (fec_workspace.blocksize + fec_workspace.prefixsize + 2));
+              bool usb_video_ok = true;
+              for (std::size_t y = next_shard_to_send; y <= batch_end_inclusive; ++y) {
+                const auto prefix = fec_workspace.prefixsize ?
+                                      std::string_view(fec_workspace.prefix(y), fec_workspace.prefixsize) :
+                                      std::string_view {};
+                if (!usb_stream_tunnel::append_video_datagram(batch, prefix, {fec_workspace.wire_data(y), fec_workspace.blocksize})) {
+                  usb_video_ok = false;
+                  break;
+                }
+              }
+              if (!usb_video_ok || !session->video.direct_usb->enqueue(std::move(batch))) {
+                session::stop(*session);
+                throw video_send_failed_t {true, unsigned(blockIndex), 0};
+              }
+              frame_packets_accepted += current_batch_size;
+              ratecontrol_group_packets_sent += current_batch_size;
+              ratecontrol_frame_packets_sent += current_batch_size;
+              ratecontrol_next_frame_start = ratecontrol_frame_start +
+                                             frame_pacing_delay(ratecontrol_frame_packets_sent);
+            } else {
+              const auto send_result = send_video_batch(
+                current_batch_size,
+                batch_info.allow_fallback,
+                [&] { return platf::send_batch(batch_info); },
+                [&](std::size_t y) {
+                  auto send_info = platf::send_info_t {
+                    fec_workspace.prefix(next_shard_to_send + y),
+                    fec_workspace.prefixsize,
+                    fec_workspace.wire_data(next_shard_to_send + y),
+                    fec_workspace.blocksize,
+                    (uintptr_t) sock.native_handle(),
+                    peer_address,
+                    session->video.peer.port(),
+                    session_local_address,
+                  };
+                  send_info.send_cancelled = send_cancelled;
+                  return platf::send(send_info);
+                },
+                send_cancelled
+              );
+              burst_fallback_batches += send_result.used_fallback;
+              frame_packets_accepted += send_result.packets_accepted;
+              ratecontrol_group_packets_sent += send_result.packets_accepted;
+              ratecontrol_frame_packets_sent += send_result.packets_accepted;
+              // Keep pacing debt from accepted batches even if this block or
+              // frame aborts before its final shard.
+              ratecontrol_next_frame_start = ratecontrol_frame_start +
+                                             frame_pacing_delay(ratecontrol_frame_packets_sent);
+              if (!send_result.sent) {
+                throw video_send_failed_t {send_result.cancelled, unsigned(blockIndex), send_result.packets_accepted};
+              }
+            }
+            frame_send_batch_latency_logger.second_point_now_and_log();
+            burst_last_return = std::chrono::steady_clock::now();
+            const double send_ms = std::chrono::duration<double, std::milli>(burst_last_return - send_start).count();
+            burst_send_ms += send_ms;
+            burst_max_send_ms = std::max(burst_max_send_ms, send_ms);
+
+            next_shard_to_send = batch_end_inclusive + 1;
+          };
+
+          // Phase 1: transmit data shards 0..data_shards-1 immediately while RS parity
+          // runs overlapped on the helper thread. Only touch RTP [0..11] and fecInfo [28..31]
+          // on plaintext shards (frameIndex & multiFecBlocks were already populated above).
+          for (std::size_t x = 0; x < fec_workspace.data_shards; ++x) {
+            auto *inspect = (video_packet_raw_t *) fec_workspace.plaintext_data(x);
 
             inspect->packet.fecInfo =
               (uint32_t) (x << 12 |
-                          shards.data_shards << 22 |
-                          shards.percentage << 4);
+                          fec_workspace.data_shards << 22 |
+                          fec_workspace.percentage << 4);
 
             inspect->rtp.header = 0x80 | FLAG_EXTENSION;
             inspect->rtp.sequenceNumber = util::endian::big<uint16_t>(lowseq + x);
             inspect->rtp.timestamp = util::endian::big<uint32_t>(timestamp);
 
-            inspect->packet.multiFecBlocks = (blockIndex << 4) | ((fec_blocks_needed - 1) << 6);
-            inspect->packet.frameIndex = (uint32_t) packet->frame_index();
-
-            // Encrypt this shard if video encryption is enabled
-            if (session->video.cipher) {
-              // We use the deterministic IV construction algorithm specified in NIST SP 800-38D
-              // Section 8.2.1. The sequence number is our "invocation" field and the 'V' in the
-              // high bytes is the "fixed" field. Because each client provides their own unique
-              // key, our values in the fixed field need only uniquely identify each independent
-              // use of the client's key with AES-GCM in our code.
-              //
-              // The IV counter is 64 bits long which allows for 2^64 encrypted video packets
-              // to be sent to each client before the IV repeats.
-              std::copy_n((uint8_t *) &session->video.gcm_iv_counter, sizeof(session->video.gcm_iv_counter), std::begin(iv));
-              iv[11] = 'V';  // Video stream
-              session->video.gcm_iv_counter++;
-
-              // Encrypt the target buffer in place
-              auto *prefix = (video_packet_enc_prefix_t *) shards.prefix(x);
-              prefix->frameNumber = (std::uint32_t) packet->frame_index();
-              std::copy(std::begin(iv), std::end(iv), prefix->iv);
-              session->video.cipher->encrypt(std::string_view {(char *) inspect, (size_t) blocksize}, prefix->tag, (uint8_t *) inspect, &iv);
-            }
+            encrypt_shard_if_needed(x, inspect);
 
             if (x - next_shard_to_send + 1 >= send_batch_size ||
-                x + 1 == shards.size()) {
-              if (send_cancelled()) {
-                throw video_send_failed_t {true, unsigned(blockIndex), 0};
-              }
-              // Do pacing within the frame.
-              // Also trigger pacing before the first send_batch() of the frame
-              // to account for the last send_batch() of the previous frame.
-              if (pacing_ceiling > 0 || ratecontrol_group_packets_sent >= ratecontrol_packets_in_1ms ||
-                  ratecontrol_frame_packets_sent == 0) {
-                auto due = ratecontrol_frame_start + frame_pacing_delay(ratecontrol_frame_packets_sent);
-
-                auto now = std::chrono::steady_clock::now();
-                if (now < due) {
-                  auto sleep_time = due - now;
-                  ratecontrol_sleep_logger.collect_and_log(std::chrono::duration<double, std::milli>(sleep_time).count());
-                  const auto sleep_start = std::chrono::steady_clock::now();
-                  if (pacing_ceiling > 0) {
-                    if (!wait_for_video_pacing(due, [] { return std::chrono::steady_clock::now(); },
-                          [&](auto delay) { timer->sleep_for(delay); }, send_cancelled)) {
-                      throw video_send_failed_t {true, unsigned(blockIndex), 0};
-                    }
-                  } else {
-                    timer->sleep_for(sleep_time);
-                  }
-                  if (burst_first_send) {
-                    burst_sleep_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - sleep_start).count();
-                  }
-                } else {
-                  ratecontrol_late_logger.collect_and_log(std::chrono::duration<double, std::milli>(now - due).count());
-                }
-
-                ratecontrol_group_packets_sent = 0;
-              }
-
-              size_t current_batch_size = x - next_shard_to_send + 1;
-              ratecontrol_batch_packets_logger.collect_and_log((double) current_batch_size);
-              batch_info.block_offset = next_shard_to_send;
-              batch_info.block_count = current_batch_size;
-
-              frame_send_batch_latency_logger.first_point_now();
-              const auto send_start = std::chrono::steady_clock::now();
-              if (!burst_first_send) {
-                burst_first_send = send_start;
-              }
-              if (session->video.direct_usb) {
-                std::vector<char> batch;
-                batch.reserve(current_batch_size * (shards.blocksize + shards.prefixsize + 2));
-                bool usb_video_ok = true;
-                for (std::size_t y = next_shard_to_send; y <= static_cast<std::size_t>(x); ++y) {
-                  const auto prefix = shards.prefixsize ?
-                                        std::string_view(shards.prefix(y), shards.prefixsize) :
-                                        std::string_view {};
-                  if (!usb_stream_tunnel::append_video_datagram(batch, prefix, {shards.data(y), shards.blocksize})) {
-                    usb_video_ok = false;
-                    break;
-                  }
-                }
-                if (!usb_video_ok || !session->video.direct_usb->enqueue(std::move(batch))) {
-                  session::stop(*session);
-                  throw video_send_failed_t {true, unsigned(blockIndex), 0};
-                }
-                frame_packets_accepted += current_batch_size;
-                ratecontrol_group_packets_sent += current_batch_size;
-                ratecontrol_frame_packets_sent += current_batch_size;
-                ratecontrol_next_frame_start = ratecontrol_frame_start +
-                                               frame_pacing_delay(ratecontrol_frame_packets_sent);
-              } else {
-                const auto send_result = send_video_batch(
-                  current_batch_size,
-                  batch_info.allow_fallback,
-                  [&] { return platf::send_batch(batch_info); },
-                  [&](std::size_t y) {
-                    auto send_info = platf::send_info_t {
-                      shards.prefix(next_shard_to_send + y),
-                      shards.prefixsize,
-                      shards.data(next_shard_to_send + y),
-                      shards.blocksize,
-                      (uintptr_t) sock.native_handle(),
-                      peer_address,
-                      session->video.peer.port(),
-                      session_local_address,
-                    };
-                    send_info.send_cancelled = send_cancelled;
-                    return platf::send(send_info);
-                  },
-                  send_cancelled
-                );
-                burst_fallback_batches += send_result.used_fallback;
-                frame_packets_accepted += send_result.packets_accepted;
-                ratecontrol_group_packets_sent += send_result.packets_accepted;
-                ratecontrol_frame_packets_sent += send_result.packets_accepted;
-                // Keep pacing debt from accepted batches even if this block or
-                // frame aborts before its final shard.
-                ratecontrol_next_frame_start = ratecontrol_frame_start +
-                                               frame_pacing_delay(ratecontrol_frame_packets_sent);
-                if (!send_result.sent) {
-                  throw video_send_failed_t {send_result.cancelled, unsigned(blockIndex), send_result.packets_accepted};
-                }
-              }
-              frame_send_batch_latency_logger.second_point_now_and_log();
-              burst_last_return = std::chrono::steady_clock::now();
-              const double send_ms = std::chrono::duration<double, std::milli>(burst_last_return - send_start).count();
-              burst_send_ms += send_ms;
-              burst_max_send_ms = std::max(burst_max_send_ms, send_ms);
-
-              next_shard_to_send = x + 1;
+                x + 1 == fec_workspace.data_shards) {
+              flush_send_batch(x);
             }
+          }
+
+          // Phase 2: wait for (or finish inline) RS parity calculation, populate parity
+          // shard headers, and transmit parity shards data_shards..nr_shards-1.
+          if (fec_workspace.parity_shards > 0) {
+            frame_fec_latency_logger.first_point_now();
+            const bool parity_ok = fec_encoder.finish_parity(fec_workspace);
+            fec_wait_guard.disable();
+            frame_fec_latency_logger.second_point_now_and_log();
+
+            if (!parity_ok) {
+              BOOST_LOG(error) << "Reed-Solomon parity encode failed for frame "sv << packet->frame_index()
+                               << " block "sv << blockIndex << "; skipping parity shards"sv;
+            } else {
+              for (std::size_t x = fec_workspace.data_shards; x < fec_workspace.nr_shards; ++x) {
+                auto *inspect = (video_packet_raw_t *) fec_workspace.plaintext_data(x);
+
+                inspect->packet.fecInfo =
+                  (uint32_t) (x << 12 |
+                              fec_workspace.data_shards << 22 |
+                              fec_workspace.percentage << 4);
+
+                inspect->rtp.header = 0x80 | FLAG_EXTENSION;
+                inspect->rtp.sequenceNumber = util::endian::big<uint16_t>(lowseq + x);
+                inspect->rtp.timestamp = util::endian::big<uint32_t>(timestamp);
+
+                inspect->packet.multiFecBlocks = (blockIndex << 4) | ((fec_blocks_needed - 1) << 6);
+                inspect->packet.frameIndex = (uint32_t) packet->frame_index();
+
+                encrypt_shard_if_needed(x, inspect);
+
+                if (x - next_shard_to_send + 1 >= send_batch_size ||
+                    x + 1 == fec_workspace.nr_shards) {
+                  flush_send_batch(x);
+                }
+              }
+            }
+          } else {
+            fec_wait_guard.disable();
           }
 
           // remember this in case the next frame comes immediately
@@ -3345,14 +3410,14 @@ namespace stream {
           frame_network_latency_logger.second_point_now_and_log();
 
           BOOST_LOG(verbose) << "Sent Frame seq ["sv << packet->frame_index() << "] pts ["sv << timestamp
-                             << "] shards ["sv << shards.size() << "/"sv << shards.percentage << "%]"sv
+                             << "] shards ["sv << fec_workspace.size() << "/"sv << fec_workspace.percentage << "%]"sv
                              << (frame_is_dupe ? " Dupe" : "")
                              << (packet->is_idr() ? " Key" : "")
                              << (packet->after_ref_frame_invalidation ? " RFI" : "");
 
           ++blockIndex;
-          block_first_shard += shards.data_shards;
-          lowseq += shards.size();
+          block_first_shard += fec_workspace.data_shards;
+          lowseq += fec_workspace.size();
         });
 
         session->video.lowseq = lowseq;
@@ -3369,7 +3434,7 @@ namespace stream {
               next_burst_detail_log = now + 1s;
               // Under adaptive pacing the packets/ms quantum only bounds bursts;
               // the deadlines follow the applied rate.
-              const auto pacing_detail = adaptive_pace ?
+              const auto pacing_detail = (adaptive_pace || burst_guard_pace) ?
                                            std::to_string(ratecontrol_pace.applied_bps() / 1'000) + " kbps, bursts up to " +
                                              std::to_string(ratecontrol_packets_in_1ms) + " packets" :
                                            std::to_string(pacing_ceiling > 0 ?

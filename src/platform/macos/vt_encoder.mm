@@ -194,6 +194,8 @@ namespace {
       set_property(kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse, "AllowFrameReordering"sv);
       if (prores) {
         set_int_property(kVTCompressionPropertyKey_ExpectedFrameRate, config.framerate, "ExpectedFrameRate"sv);
+        set_property(kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, kCFBooleanTrue, "PrioritizeEncodingSpeedOverQuality"sv);
+        set_property(kVTCompressionPropertyKey_MaximizePowerEfficiency, kCFBooleanFalse, "MaximizePowerEfficiency"sv);
         apply_colorspace(colorspace);
         if (hdr_metadata && is_hdr_colorspace) {
           apply_hdr_metadata(*hdr_metadata, false);
@@ -751,10 +753,26 @@ namespace {
           if (!block || data_len == 0) {
             ok = false;
           } else {
-            encoded.data.resize(data_len);
-            if (CMBlockBufferCopyDataBytes(block, 0, data_len, encoded.data.data()) != kCMBlockBufferNoErr) {
-              encoded.data.clear();
-              ok = false;
+            size_t length_at_offset = 0;
+            char *data_ptr = nullptr;
+            if (CMBlockBufferIsRangeContiguous(block, 0, data_len) &&
+                CMBlockBufferGetDataPointer(block, 0, &length_at_offset, nullptr, &data_ptr) == kCMBlockBufferNoErr &&
+                data_ptr != nullptr &&
+                length_at_offset >= data_len) {
+              CFRetain(block);
+              encoded.external_owner = std::shared_ptr<const void>(block, [](const void *p) {
+                if (p) {
+                  CFRelease(p);
+                }
+              });
+              encoded.external_data = reinterpret_cast<const uint8_t *>(data_ptr);
+              encoded.external_size = data_len;
+            } else {
+              encoded.data.resize(data_len);
+              if (CMBlockBufferCopyDataBytes(block, 0, data_len, encoded.data.data()) != kCMBlockBufferNoErr) {
+                encoded.data.clear();
+                ok = false;
+              }
             }
           }
           if (!ok) {
@@ -764,8 +782,9 @@ namespace {
           } else {
             encoded.frame_index = local_meta.frame_index;
             encoded.idr = true;
+            const size_t logged_size = encoded.external_size > 0 ? encoded.external_size : encoded.data.size();
             std::lock_guard lg {self->mutex};
-            self->frame_size_logger.collect_and_log(encoded.data.size() / 1000.);
+            self->frame_size_logger.collect_and_log(logged_size / 1000.);
           }
         } else {
           const bool use_cached_ps = sync && !sync_parameter_sets.empty();

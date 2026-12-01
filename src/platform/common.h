@@ -726,8 +726,15 @@ namespace platf {
 
   struct vt_encoded_frame {
     std::vector<uint8_t> data;
+    std::shared_ptr<const void> external_owner;
+    const uint8_t *external_data = nullptr;
+    size_t external_size = 0;
     uint64_t frame_index = 0;
     bool idr = false;
+
+    [[nodiscard]] bool empty() const {
+      return data.empty() && external_size == 0;
+    }
   };
 
   struct vt_frame_metadata_t {
@@ -746,7 +753,7 @@ namespace platf {
     virtual vt_encoded_frame encode_frame(uint64_t frame_index, bool force_idr) = 0;
     virtual int submit_frame(const vt_frame_metadata_t &meta, bool force_idr, packet_callback_t on_packet) {
       auto encoded = encode_frame(meta.frame_index, force_idr);
-      if (encoded.data.empty()) {
+      if (encoded.empty()) {
         return -1;
       }
       if (on_packet) {

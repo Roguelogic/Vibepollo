@@ -4,6 +4,7 @@
  */
 
 #include "src/thread_safe.h"
+#include "src/video_packet_queue.h"
 
 #include <atomic>
 #include <future>
@@ -758,4 +759,196 @@ TEST(ThreadSafeEventTests, PopWithWakeEarlyPredicateReturnsImmediatelyOnSubscrib
   auto popped = images.pop(2s, [&] { return idr_events.peek(); });
   ASSERT_TRUE(popped);
   EXPECT_EQ(*popped, 42);
+}
+
+namespace {
+  struct fake_video_packet_t {
+    void *channel_data = nullptr;
+    int frame_index = 0;
+    bool idr = false;
+
+    [[nodiscard]] bool is_idr() const noexcept {
+      return idr;
+    }
+  };
+}  // namespace
+
+TEST(VideoPacketQueueTests, PreIdrPurgeDropsStaleNonIdrFramesAndPreservesOtherSessions) {
+  using namespace std::chrono_literals;
+  using packet_ptr_t = std::unique_ptr<fake_video_packet_t>;
+
+  auto mail = std::make_shared<safe::mail_raw_t>();
+  auto packets = mail->queue<packet_ptr_t>("video_packets_test", 32, true);
+  auto idr_a = mail->event<bool>("idr_a");
+
+  int session_a_tag = 1;
+  int session_b_tag = 2;
+  void *session_a = &session_a_tag;
+  void *session_b = &session_b_tag;
+
+  auto make_pkt = [](void *session, int frame, bool idr) {
+    return std::make_unique<fake_video_packet_t>(fake_video_packet_t {session, frame, idr});
+  };
+
+  // Queue interleaved P-frames for Session A and Session B.
+  ASSERT_TRUE(video::packet_queue::enqueue(packets, make_pkt(session_a, 1, false), session_a, idr_a).enqueued);
+  ASSERT_TRUE(video::packet_queue::enqueue(packets, make_pkt(session_b, 10, false), session_b, idr_a).enqueued);
+  ASSERT_TRUE(video::packet_queue::enqueue(packets, make_pkt(session_a, 2, false), session_a, idr_a).enqueued);
+  ASSERT_TRUE(video::packet_queue::enqueue(packets, make_pkt(session_a, 3, false), session_a, idr_a).enqueued);
+  ASSERT_TRUE(video::packet_queue::enqueue(packets, make_pkt(session_b, 11, false), session_b, idr_a).enqueued);
+
+  // Enqueuing an IDR for Session A atomically purges only Session A's stale P-frames.
+  const auto idr_res = video::packet_queue::enqueue(packets, make_pkt(session_a, 4, true), session_a, idr_a);
+  EXPECT_TRUE(idr_res.enqueued);
+  EXPECT_FALSE(idr_res.overflowed);
+  EXPECT_EQ(idr_res.discarded, 3u);
+  EXPECT_FALSE(idr_a->peek());
+
+  // Pop order: Session B's untouched P-frames (10, 11), then Session A's fresh IDR (4).
+  auto p1 = packets->pop(0ms);
+  ASSERT_TRUE(p1);
+  EXPECT_EQ(p1->channel_data, session_b);
+  EXPECT_EQ(p1->frame_index, 10);
+
+  auto p2 = packets->pop(0ms);
+  ASSERT_TRUE(p2);
+  EXPECT_EQ(p2->channel_data, session_b);
+  EXPECT_EQ(p2->frame_index, 11);
+
+  auto p3 = packets->pop(0ms);
+  ASSERT_TRUE(p3);
+  EXPECT_EQ(p3->channel_data, session_a);
+  EXPECT_EQ(p3->frame_index, 4);
+  EXPECT_TRUE(p3->is_idr());
+  EXPECT_FALSE(packets->pop(0ms));
+
+  // Explicit IDR-request purge drops only queued non-IDR packets for that session.
+  ASSERT_TRUE(video::packet_queue::enqueue(packets, make_pkt(session_a, 5, true), session_a, idr_a).enqueued);
+  ASSERT_TRUE(video::packet_queue::enqueue(packets, make_pkt(session_a, 6, false), session_a, idr_a).enqueued);
+  ASSERT_TRUE(video::packet_queue::enqueue(packets, make_pkt(session_b, 12, false), session_b, idr_a).enqueued);
+  ASSERT_TRUE(video::packet_queue::enqueue(packets, make_pkt(session_a, 7, false), session_a, idr_a).enqueued);
+
+  EXPECT_EQ(video::packet_queue::purge_non_idr(packets, session_a), 2u);
+
+  auto q1 = packets->pop(0ms);
+  ASSERT_TRUE(q1);
+  EXPECT_EQ(q1->channel_data, session_a);
+  EXPECT_EQ(q1->frame_index, 5);
+  EXPECT_TRUE(q1->is_idr());
+
+  auto q2 = packets->pop(0ms);
+  ASSERT_TRUE(q2);
+  EXPECT_EQ(q2->channel_data, session_b);
+  EXPECT_EQ(q2->frame_index, 12);
+  EXPECT_FALSE(packets->pop(0ms));
+}
+
+TEST(VideoPacketQueueTests, PreIdrPurgePreservesAllIntraProResFrames) {
+  using namespace std::chrono_literals;
+  using packet_ptr_t = std::unique_ptr<fake_video_packet_t>;
+
+  auto mail = std::make_shared<safe::mail_raw_t>();
+  auto packets = mail->queue<packet_ptr_t>("prores_packets_test", 32, true);
+  auto idr_ev = mail->event<bool>("prores_idr");
+
+  int session_tag = 1;
+  void *session = &session_tag;
+
+  // ProRes marks every frame is_idr() == true; normal queuing must not drop prior frames.
+  for (int i = 1; i <= 3; ++i) {
+    const auto res = video::packet_queue::enqueue(
+      packets,
+      std::make_unique<fake_video_packet_t>(fake_video_packet_t {session, i, true}),
+      session,
+      idr_ev
+    );
+    EXPECT_TRUE(res.enqueued);
+    EXPECT_FALSE(res.overflowed);
+    EXPECT_EQ(res.discarded, 0u);
+  }
+
+  for (int i = 1; i <= 3; ++i) {
+    auto pkt = packets->pop(0ms);
+    ASSERT_TRUE(pkt);
+    EXPECT_EQ(pkt->frame_index, i);
+  }
+  EXPECT_FALSE(packets->pop(0ms));
+}
+
+TEST(VideoPacketQueueTests, OverflowRequestsIdrAndIsolatesOtherSessions) {
+  using namespace std::chrono_literals;
+  using packet_ptr_t = std::unique_ptr<fake_video_packet_t>;
+
+  auto mail = std::make_shared<safe::mail_raw_t>();
+  auto packets = mail->queue<packet_ptr_t>("overflow_video_packets_test", 32, true);
+  auto idr_a = mail->event<bool>("overflow_idr_a");
+  auto idr_b = mail->event<bool>("overflow_idr_b");
+
+  int session_a_tag = 1;
+  int session_b_tag = 2;
+  void *session_a = &session_a_tag;
+  void *session_b = &session_b_tag;
+
+  auto make_pkt = [](void *session, int frame, bool idr) {
+    return std::make_unique<fake_video_packet_t>(fake_video_packet_t {session, frame, idr});
+  };
+
+  // Fill 32-entry queue with 28 packets from Session A and 4 packets from Session B.
+  ASSERT_TRUE(video::packet_queue::enqueue(packets, make_pkt(session_a, 1, true), session_a, idr_a).enqueued);
+  for (int i = 2; i <= 28; ++i) {
+    ASSERT_TRUE(video::packet_queue::enqueue(packets, make_pkt(session_a, i, false), session_a, idr_a).enqueued);
+  }
+  for (int i = 100; i < 104; ++i) {
+    ASSERT_TRUE(video::packet_queue::enqueue(packets, make_pkt(session_b, i, false), session_b, idr_b).enqueued);
+  }
+  EXPECT_FALSE(idr_a->peek());
+  EXPECT_FALSE(idr_b->peek());
+
+  // 33rd packet (P-frame for Session A) triggers overflow:
+  // - Session A's 28 stale queued packets are purged
+  // - incoming P-frame (29) is dropped (predecessors gone)
+  // - idr_a is raised for recovery
+  // - Session B's 4 queued packets stay completely intact!
+  const auto ovf = video::packet_queue::enqueue(packets, make_pkt(session_a, 29, false), session_a, idr_a);
+  EXPECT_TRUE(ovf.overflowed);
+  EXPECT_FALSE(ovf.enqueued);
+  EXPECT_EQ(ovf.discarded, 28u);
+  EXPECT_TRUE(idr_a->peek());
+  EXPECT_FALSE(idr_b->peek());
+  idr_a->pop();
+
+  for (int i = 100; i < 104; ++i) {
+    auto pkt = packets->pop(0ms);
+    ASSERT_TRUE(pkt);
+    EXPECT_EQ(pkt->channel_data, session_b);
+    EXPECT_EQ(pkt->frame_index, i);
+  }
+  EXPECT_FALSE(packets->pop(0ms));
+
+  // If Session B alone fills all 32 slots, an overflowing Session A packet requests
+  // IDR for Session A without wiping Session B's queue.
+  for (int i = 1; i <= 32; ++i) {
+    ASSERT_TRUE(video::packet_queue::enqueue(packets, make_pkt(session_b, i, false), session_b, idr_b).enqueued);
+  }
+  const auto blocked = video::packet_queue::enqueue(packets, make_pkt(session_a, 50, true), session_a, idr_a);
+  EXPECT_TRUE(blocked.overflowed);
+  EXPECT_FALSE(blocked.enqueued);
+  EXPECT_EQ(blocked.discarded, 0u);
+  EXPECT_TRUE(idr_a->peek());
+  EXPECT_FALSE(idr_b->peek());
+  idr_a->pop();
+
+  // When Session B pushes an IDR onto its own 32 queued P-frames, pre-purge clears
+  // all 32 stale P-frames BEFORE the overflow check and enqueues the IDR immediately.
+  const auto recovered = video::packet_queue::enqueue(packets, make_pkt(session_b, 33, true), session_b, idr_b);
+  EXPECT_TRUE(recovered.enqueued);
+  EXPECT_FALSE(recovered.overflowed);
+  EXPECT_EQ(recovered.discarded, 32u);
+  EXPECT_FALSE(idr_b->peek());
+  auto front = packets->pop(0ms);
+  ASSERT_TRUE(front);
+  EXPECT_EQ(front->channel_data, session_b);
+  EXPECT_EQ(front->frame_index, 33);
+  EXPECT_TRUE(front->is_idr());
+  EXPECT_FALSE(packets->pop(0ms));
 }

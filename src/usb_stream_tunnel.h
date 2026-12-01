@@ -37,12 +37,21 @@ namespace usb_stream_tunnel {
       std::size_t header_size = 0;
       std::vector<char> char_payload;
       std::vector<std::uint8_t> byte_payload;
+      std::shared_ptr<const void> external_owner;
+      const char *external_data = nullptr;
+      std::size_t external_size = 0;
 
       [[nodiscard]] std::size_t payload_size() const {
+        if (external_size > 0) {
+          return external_size;
+        }
         return !byte_payload.empty() ? byte_payload.size() : char_payload.size();
       }
 
       [[nodiscard]] const char *payload_data() const {
+        if (external_size > 0) {
+          return external_data;
+        }
         return !byte_payload.empty() ? reinterpret_cast<const char *>(byte_payload.data()) : char_payload.data();
       }
 
@@ -54,6 +63,13 @@ namespace usb_stream_tunnel {
     bool enqueue(std::vector<char> batch);
     bool enqueue_latest(std::vector<char> batch);
     bool enqueue_latest(const void *header, std::size_t header_size, std::vector<std::uint8_t> payload);
+    bool enqueue_latest(
+      const void *header,
+      std::size_t header_size,
+      std::shared_ptr<const void> owner,
+      const void *payload,
+      std::size_t payload_size
+    );
     bool next_batch(frame_batch_t &batch);
     bool next_batch(std::vector<char> &batch);
     bool active() const;

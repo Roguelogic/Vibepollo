@@ -440,6 +440,20 @@ namespace video {
         idr {idr} {
     }
 
+    packet_raw_generic(
+      std::shared_ptr<const void> external_owner,
+      const uint8_t *external_data,
+      size_t external_size,
+      int64_t frame_index,
+      bool idr
+    ):
+        external_owner {std::move(external_owner)},
+        external_data {external_data},
+        external_size {external_size},
+        index {frame_index},
+        idr {idr} {
+    }
+
     bool is_idr() override {
       return idr;
     }
@@ -449,14 +463,17 @@ namespace video {
     }
 
     uint8_t *data() override {
-      return frame_data.data();
+      return (external_owner && external_size > 0) ? const_cast<uint8_t *>(external_data) : frame_data.data();
     }
 
     size_t data_size() override {
-      return frame_data.size();
+      return (external_owner && external_size > 0) ? external_size : frame_data.size();
     }
 
     std::vector<uint8_t> frame_data;
+    std::shared_ptr<const void> external_owner;
+    const uint8_t *external_data = nullptr;
+    size_t external_size = 0;
     int64_t index;
     bool idr;
   };

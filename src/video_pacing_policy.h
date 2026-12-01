@@ -4,7 +4,10 @@
  */
 #pragma once
 
+#include "video_fec_status.h"
+
 #include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -139,6 +142,315 @@ namespace stream::pacing {
     const auto demand_packets_per_ms = (demand_1_5x_kbps + 8 * payload_bytes - 1) / (8 * payload_bytes);
     return std::max<std::size_t>(min_burst_packets_per_ms, std::size_t(demand_packets_per_ms));
   }
+
+  struct burst_guard_plan_t {
+    std::uint64_t rate_bps {};
+    std::size_t batch_packets {};
+  };
+
+  struct burst_guard_event_t {
+    bool changed {false};
+    std::uint64_t old_bps {};
+    std::uint64_t new_bps {};
+    std::size_t batch_packets {};
+    const char *reason {""};
+  };
+
+  /// Dynamic loss- and RTT-responsive burst guard for large or IDR frames.
+  /// Leaves ordinary small/medium frames unpaced (`std::nullopt`) while spacing
+  /// heavy bursts in ~0.5 ms sub-ms quanta (16–24 packets) and adapting rate
+  /// between the legacy floor and a higher Wi-Fi ceiling.
+  class burst_guard_controller_t {
+  public:
+    using clock = std::chrono::steady_clock;
+    using time_point = clock::time_point;
+    using duration = std::chrono::nanoseconds;
+
+    static constexpr std::uint64_t default_start_bps = 350'000'000ULL;
+    static constexpr std::uint64_t default_ceiling_bps = 550'000'000ULL;
+    static constexpr std::uint64_t ramp_step_bps = 50'000'000ULL;
+    static constexpr std::chrono::milliseconds min_ramp_interval {1500};
+    static constexpr std::size_t min_guarded_frames_per_ramp = 3;
+    static constexpr std::chrono::seconds recovered_hold {5};
+    static constexpr std::chrono::seconds severe_hold_initial {8};
+    static constexpr std::chrono::seconds severe_hold_max {30};
+    static constexpr std::chrono::milliseconds rtt_queue_min_delta {10};
+    static constexpr std::chrono::milliseconds tick_min_interval {500};
+    static constexpr std::chrono::seconds recovered_window {2};
+
+    static std::uint64_t compute_floor_bps(int bitrate_kbps, std::size_t payload_bytes, std::size_t wire_bytes) {
+      if (payload_bytes == 0 || wire_bytes == 0) {
+        return 0;
+      }
+      constexpr std::size_t min_burst_packets_per_ms = 20;
+      const auto demand_1_5x_kbps = std::uint64_t(std::max(bitrate_kbps, 0)) * 18 / 10;
+      const auto demand_packets_per_ms = (demand_1_5x_kbps + 8 * payload_bytes - 1) / (8 * payload_bytes);
+      const auto floor_pkts_per_ms = std::max<std::size_t>(min_burst_packets_per_ms, std::size_t(demand_packets_per_ms));
+      return std::uint64_t(floor_pkts_per_ms) * std::uint64_t(wire_bytes) * 8000ULL;
+    }
+
+    static std::uint64_t compute_ceiling_bps(std::uint64_t link_ceiling_bps, std::uint64_t floor_bps, int bitrate_kbps) {
+      const auto double_floor = floor_bps > std::numeric_limits<std::uint64_t>::max() / 2 ?
+                                  std::numeric_limits<std::uint64_t>::max() :
+                                  floor_bps * 2;
+      const auto target_ceiling = std::max<std::uint64_t>(
+        default_ceiling_bps,
+        std::max(double_floor, std::uint64_t(std::max(bitrate_kbps, 0)) * 3500ULL)
+      );
+      const auto bounded = link_ceiling_bps > 0 ? std::min(target_ceiling, link_ceiling_bps) : target_ceiling;
+      return std::max(bounded, floor_bps);
+    }
+
+    static std::size_t compute_batch_packets(std::uint64_t rate_bps, std::size_t wire_bytes) {
+      const auto denom_wire = std::max<std::size_t>(wire_bytes, 1);
+      const auto pkts_per_ms = std::max<std::size_t>(1, std::size_t(rate_bps / 8 / 1000 / denom_wire));
+      return std::clamp<std::size_t>((pkts_per_ms + 1) / 2, std::min<std::size_t>(pkts_per_ms, 16), 24);
+    }
+
+    std::optional<burst_guard_plan_t> plan_frame(
+      bool is_idr,
+      std::size_t frame_wire_packets,
+      int bitrate_kbps,
+      std::size_t payload_bytes,
+      std::size_t wire_bytes,
+      std::uint64_t link_ceiling_bps,
+      time_point now
+    ) {
+      if (payload_bytes == 0 || wire_bytes == 0) {
+        return std::nullopt;
+      }
+      wire_bytes_ = wire_bytes;
+      floor_bps_ = compute_floor_bps(bitrate_kbps, payload_bytes, wire_bytes);
+      ceiling_bps_ = compute_ceiling_bps(link_ceiling_bps, floor_bps_, bitrate_kbps);
+      if (!initialized_) {
+        initialized_ = true;
+        current_bps_ = std::clamp(default_start_bps, floor_bps_, ceiling_bps_);
+        last_change_at_ = now;
+      } else {
+        current_bps_ = std::clamp(current_bps_, floor_bps_, ceiling_bps_);
+      }
+
+      constexpr std::size_t idr_threshold_packets = 48;
+      constexpr std::size_t large_frame_threshold_packets = 80;
+      const bool needs_guard = (is_idr && frame_wire_packets >= idr_threshold_packets) ||
+                               frame_wire_packets >= large_frame_threshold_packets;
+      if (!needs_guard) {
+        return std::nullopt;
+      }
+
+      ++clean_guarded_frames_;
+      last_guarded_frame_at_ = now;
+      return burst_guard_plan_t {
+        current_bps_,
+        compute_batch_packets(current_bps_, wire_bytes),
+      };
+    }
+
+    burst_guard_event_t on_fec_block(
+      time_point now,
+      std::uint32_t frame,
+      std::uint32_t last_sent,
+      const fec_block_t &block
+    ) {
+      if (!initialized_ || std::uint32_t(last_sent - frame) >= 512) {
+        return {};
+      }
+      if (after_frame_ && static_cast<std::int32_t>(frame - *after_frame_) <= 0) {
+        return {};
+      }
+      if (block.kind == fec_block_t::kind_e::clean ||
+          (block.kind == fec_block_t::kind_e::recovered && block.lost == 0)) {
+        return {};
+      }
+
+      if (block.kind == fec_block_t::kind_e::unrecoverable) {
+        const auto old_bps = current_bps_;
+        const auto next_bps = std::max(floor_bps_, current_bps_ / 2);
+        if (last_severe_at_ && (now - *last_severe_at_) <= std::chrono::seconds {30}) {
+          severe_hold_ = std::min(severe_hold_ * 2, severe_hold_max);
+        } else {
+          severe_hold_ = severe_hold_initial;
+        }
+        last_severe_at_ = now;
+        extend_hold(now + severe_hold_);
+        after_frame_ = last_sent;
+        reset_clean_counters(now);
+        current_bps_ = next_bps;
+        return {
+          next_bps != old_bps,
+          old_bps,
+          next_bps,
+          compute_batch_packets(next_bps, wire_bytes_),
+          "unrecoverable FEC loss",
+        };
+      }
+
+      if (!recent_recovered_window_start_ || (now - *recent_recovered_window_start_) > recovered_window) {
+        recent_recovered_window_start_ = now;
+        recent_recovered_count_ = 1;
+      } else {
+        ++recent_recovered_count_;
+      }
+      if (block.lost < 2 && recent_recovered_count_ < 2) {
+        return {};
+      }
+
+      const auto old_bps = current_bps_;
+      const auto next_bps = std::max(floor_bps_, current_bps_ * 7 / 10);
+      after_frame_ = last_sent;
+      extend_hold(now + recovered_hold);
+      reset_clean_counters(now);
+      current_bps_ = next_bps;
+      return {
+        next_bps != old_bps,
+        old_bps,
+        next_bps,
+        compute_batch_packets(next_bps, wire_bytes_),
+        "FEC recovered early backoff",
+      };
+    }
+
+    burst_guard_event_t tick(
+      time_point now,
+      std::uint64_t send_failures,
+      std::optional<std::uint32_t> last_sent,
+      std::chrono::milliseconds rtt
+    ) {
+      if (!initialized_) {
+        last_send_failures_ = send_failures;
+        return {};
+      }
+      if (send_failures > last_send_failures_) {
+        last_send_failures_ = send_failures;
+        const auto old_bps = current_bps_;
+        const auto next_bps = std::max(floor_bps_, current_bps_ / 2);
+        if (last_severe_at_ && (now - *last_severe_at_) <= std::chrono::seconds {30}) {
+          severe_hold_ = std::min(severe_hold_ * 2, severe_hold_max);
+        } else {
+          severe_hold_ = severe_hold_initial;
+        }
+        last_severe_at_ = now;
+        extend_hold(now + severe_hold_);
+        after_frame_ = last_sent;
+        reset_clean_counters(now);
+        last_tick_at_ = now;
+        current_bps_ = next_bps;
+        return {
+          next_bps != old_bps,
+          old_bps,
+          next_bps,
+          compute_batch_packets(next_bps, wire_bytes_),
+          "socket send failure",
+        };
+      }
+
+      if (last_tick_at_ && (now - *last_tick_at_) < tick_min_interval) {
+        return {};
+      }
+      last_tick_at_ = now;
+
+      if (rtt > std::chrono::milliseconds::zero() && rtt < std::chrono::milliseconds {250}) {
+        min_rtt_ = min_rtt_ ? std::min(*min_rtt_, rtt) : rtt;
+      }
+      const bool queued = min_rtt_.has_value() && rtt > *min_rtt_ + std::max(*min_rtt_, rtt_queue_min_delta);
+      if (queued) {
+        ++consecutive_queued_ticks_;
+        clean_guarded_frames_ = 0;
+        if (consecutive_queued_ticks_ >= 2) {
+          consecutive_queued_ticks_ = 0;
+          const auto old_bps = current_bps_;
+          const auto next_bps = std::max(floor_bps_, current_bps_ * 7 / 10);
+          after_frame_ = last_sent;
+          extend_hold(now + recovered_hold);
+          last_change_at_ = now;
+          current_bps_ = next_bps;
+          return {
+            next_bps != old_bps,
+            old_bps,
+            next_bps,
+            compute_batch_packets(next_bps, wire_bytes_),
+            "RTT queueing backoff",
+          };
+        }
+        return {};
+      }
+      consecutive_queued_ticks_ = 0;
+
+      const bool hold_elapsed = !hold_until_ || now >= *hold_until_;
+      if (current_bps_ < ceiling_bps_ &&
+          hold_elapsed &&
+          (now - last_change_at_) >= min_ramp_interval &&
+          clean_guarded_frames_ >= min_guarded_frames_per_ramp) {
+        const auto old_bps = current_bps_;
+        const auto next_bps = std::min(ceiling_bps_, current_bps_ + ramp_step_bps);
+        clean_guarded_frames_ = 0;
+        last_change_at_ = now;
+        current_bps_ = next_bps;
+        if (severe_hold_ > severe_hold_initial) {
+          severe_hold_ = std::max(severe_hold_initial, severe_hold_ / 2);
+        }
+        return {
+          next_bps != old_bps,
+          old_bps,
+          next_bps,
+          compute_batch_packets(next_bps, wire_bytes_),
+          "clean ramp",
+        };
+      }
+      return {};
+    }
+
+    std::uint64_t current_bps() const {
+      return current_bps_;
+    }
+
+    std::uint64_t floor_bps() const {
+      return floor_bps_;
+    }
+
+    std::uint64_t ceiling_bps() const {
+      return ceiling_bps_;
+    }
+
+    std::optional<std::chrono::milliseconds> min_rtt() const {
+      return min_rtt_;
+    }
+
+  private:
+    void extend_hold(time_point until) {
+      hold_until_ = hold_until_ ? std::max(*hold_until_, until) : until;
+    }
+
+    void reset_clean_counters(time_point now) {
+      clean_guarded_frames_ = 0;
+      recent_recovered_count_ = 0;
+      recent_recovered_window_start_.reset();
+      consecutive_queued_ticks_ = 0;
+      last_change_at_ = now;
+    }
+
+    bool initialized_ {false};
+    std::uint64_t current_bps_ {default_start_bps};
+    std::uint64_t floor_bps_ {0};
+    std::uint64_t ceiling_bps_ {default_ceiling_bps};
+    std::size_t wire_bytes_ {1466};
+
+    std::size_t clean_guarded_frames_ {0};
+    time_point last_change_at_ {};
+    time_point last_guarded_frame_at_ {};
+    std::optional<time_point> hold_until_;
+    std::chrono::seconds severe_hold_ {severe_hold_initial};
+    std::optional<time_point> last_severe_at_;
+
+    std::optional<time_point> recent_recovered_window_start_;
+    std::size_t recent_recovered_count_ {0};
+    std::optional<std::uint32_t> after_frame_;
+
+    std::uint64_t last_send_failures_ {0};
+    std::optional<time_point> last_tick_at_;
+    std::optional<std::chrono::milliseconds> min_rtt_;
+    std::size_t consecutive_queued_ticks_ {0};
+  };
 
   /// Packets in one millisecond of pacing time, based on stream and frame demand.
   /// `frame_packets` includes any transport parity packets for the frame.

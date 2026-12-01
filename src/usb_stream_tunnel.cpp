@@ -28,6 +28,9 @@
 #include <boost/property_tree/xml_parser.hpp>
 #include <nlohmann/json.hpp>
 #include <pthread.h>
+#ifdef __APPLE__
+  #include <pthread/qos.h>
+#endif
 
 #ifndef SUNSHINE_TESTS
   #include "logging.h"
@@ -40,6 +43,12 @@ namespace usb_stream_tunnel {
       (void) ::pthread_setname_np(name);
 #else
       (void) name;
+#endif
+    }
+
+    void set_usb_thread_priority() {
+#ifdef __APPLE__
+      (void) ::pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
 #endif
     }
     namespace asio = boost::asio;
@@ -443,6 +452,7 @@ namespace usb_stream_tunnel {
     }
 
     void relay_udp(asio::io_context &io, mux_socket &usb, udp::socket &local, util::stop_token stop) {
+      set_usb_thread_priority();
       std::array<unsigned char, 2> header {};
       std::array<char, max_datagram> to_local {};
       std::array<char, max_datagram + 2> to_usb {};
@@ -510,6 +520,7 @@ namespace usb_stream_tunnel {
       const std::string &token
     ) {
       set_usb_thread_name("usb::video");
+      set_usb_thread_priority();
       asio::io_context io;
       auto usb = connect_device(io, mux_socket_path, device, stop);
       const int sndbuf = 2 * 1024 * 1024;
@@ -736,9 +747,9 @@ namespace usb_stream_tunnel {
     if (closed_ || total_size == 0 || total_size > max_raw_video_queue) {
       return false;
     }
-    // Intra-only raw frames (ProRes / PyroWave) are self-contained: drop stale unsent frames when USB
-    // momentarily backs up so glass-to-glass latency never accumulates past 1 queued frame.
-    while (!queue_.empty() && (queue_.size() >= 2 || total_size > max_raw_video_queue - queued_bytes_)) {
+    // Intra-only raw frames (ProRes / PyroWave) are self-contained: keep at most 1 latest waiting
+    // frame behind the frame actively being written so USB backpressure never adds queue latency.
+    while (!queue_.empty() && (queue_.size() >= 1 || total_size > max_raw_video_queue - queued_bytes_)) {
       queued_bytes_ -= queue_.front().total_size();
       queue_.pop_front();
     }
@@ -767,6 +778,27 @@ namespace usb_stream_tunnel {
     return enqueue_latest_batch(std::move(entry));
   }
 
+  bool video_channel::enqueue_latest(
+    const void *header,
+    std::size_t header_size,
+    std::shared_ptr<const void> owner,
+    const void *payload,
+    std::size_t payload_size
+  ) {
+    if (header_size > frame_batch_t::max_header_size || (header_size > 0 && !header) || !owner || !payload || payload_size == 0) {
+      return false;
+    }
+    frame_batch_t entry;
+    if (header_size > 0) {
+      std::memcpy(entry.header.data(), header, header_size);
+      entry.header_size = header_size;
+    }
+    entry.external_owner = std::move(owner);
+    entry.external_data = static_cast<const char *>(payload);
+    entry.external_size = payload_size;
+    return enqueue_latest_batch(std::move(entry));
+  }
+
   bool video_channel::next_batch(frame_batch_t &batch) {
     std::unique_lock lock {mutex_};
     ready_.wait_for(lock, 100ms, [&] {
@@ -786,7 +818,7 @@ namespace usb_stream_tunnel {
     if (!next_batch(entry)) {
       return false;
     }
-    if (entry.header_size == 0 && entry.byte_payload.empty()) {
+    if (entry.header_size == 0 && entry.byte_payload.empty() && entry.external_size == 0) {
       batch = std::move(entry.char_payload);
       return true;
     }

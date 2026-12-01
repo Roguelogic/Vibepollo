@@ -140,7 +140,7 @@ TEST(UsbStreamTunnelTest, VideoChannelZeroCopyHeaderBatchAndDropOldest) {
   ASSERT_EQ(out1.payload_size(), 4U);
   EXPECT_EQ(reinterpret_cast<const std::uint8_t *>(out1.payload_data()), p1_orig_ptr);
 
-  // Drop-oldest cap: queueing 3 frames keeps only the latest 2.
+  // Drop-oldest cap: queueing 3 waiting frames keeps only the newest 1 waiting frame.
   const std::array<char, 4> hdr2 {'H', 'D', 'R', '2'};
   const std::array<char, 4> hdr3 {'H', 'D', 'R', '3'};
   const std::array<char, 4> hdr4 {'H', 'D', 'R', '4'};
@@ -148,14 +148,45 @@ TEST(UsbStreamTunnelTest, VideoChannelZeroCopyHeaderBatchAndDropOldest) {
   ASSERT_TRUE(ch.enqueue_latest(hdr3.data(), hdr3.size(), {3}));
   ASSERT_TRUE(ch.enqueue_latest(hdr4.data(), hdr4.size(), {4}));
 
-  usb_stream_tunnel::video_channel::frame_batch_t out2;
-  usb_stream_tunnel::video_channel::frame_batch_t out3;
-  ASSERT_TRUE(ch.next_batch(out2));
-  ASSERT_TRUE(ch.next_batch(out3));
-  EXPECT_EQ(std::string_view(out2.header.data(), out2.header_size), "HDR3");
-  EXPECT_EQ(std::string_view(out3.header.data(), out3.header_size), "HDR4");
-  EXPECT_EQ(out2.byte_payload, (std::vector<std::uint8_t> {3}));
-  EXPECT_EQ(out3.byte_payload, (std::vector<std::uint8_t> {4}));
+  usb_stream_tunnel::video_channel::frame_batch_t out4;
+  ASSERT_TRUE(ch.next_batch(out4));
+  EXPECT_EQ(std::string_view(out4.header.data(), out4.header_size), "HDR4");
+  EXPECT_EQ(out4.byte_payload, (std::vector<std::uint8_t> {4}));
+}
+
+TEST(UsbStreamTunnelTest, VideoChannelExternalOwnerZeroCopyAndDropLifecycle) {
+  usb_stream_tunnel::video_channel ch;
+  const std::array<char, 4> hdr {'E', 'X', 'T', '0'};
+
+  auto payload1 = std::make_shared<std::vector<std::uint8_t>>(std::initializer_list<std::uint8_t> {1, 2, 3, 4});
+  auto payload2 = std::make_shared<std::vector<std::uint8_t>>(std::initializer_list<std::uint8_t> {5, 6, 7, 8, 9});
+  std::weak_ptr<std::vector<std::uint8_t>> weak1 = payload1;
+  std::weak_ptr<std::vector<std::uint8_t>> weak2 = payload2;
+  const std::uint8_t *expected_ptr2 = payload2->data();
+
+  // Invalid guards
+  EXPECT_FALSE(ch.enqueue_latest(hdr.data(), hdr.size(), std::shared_ptr<const void> {}, payload1->data(), payload1->size()));
+  EXPECT_FALSE(ch.enqueue_latest(hdr.data(), hdr.size(), payload1, nullptr, 4));
+  EXPECT_FALSE(ch.enqueue_latest(hdr.data(), hdr.size(), payload1, payload1->data(), 0));
+
+  ASSERT_TRUE(ch.enqueue_latest(hdr.data(), hdr.size(), payload1, payload1->data(), payload1->size()));
+  payload1.reset();
+  EXPECT_FALSE(weak1.expired());
+
+  // Enqueueing a newer external-owner frame drops payload1 and releases its owner immediately.
+  ASSERT_TRUE(ch.enqueue_latest(hdr.data(), hdr.size(), payload2, payload2->data(), payload2->size()));
+  payload2.reset();
+  EXPECT_TRUE(weak1.expired());
+  EXPECT_FALSE(weak2.expired());
+
+  {
+    usb_stream_tunnel::video_channel::frame_batch_t batch;
+    ASSERT_TRUE(ch.next_batch(batch));
+    EXPECT_EQ(batch.payload_size(), 5U);
+    EXPECT_EQ(reinterpret_cast<const std::uint8_t *>(batch.payload_data()), expected_ptr2);
+    EXPECT_FALSE(weak2.expired());
+  }
+  EXPECT_TRUE(weak2.expired());
 }
 
 TEST(UsbStreamTunnelTest, EndToEndMockUsbmuxdOfferRelaysAndDirectVideo) {

@@ -8,6 +8,7 @@
 #include "src/haptics_gain.h"
 #include "src/send_result_observation.h"
 #include "src/stream_protocol.h"
+#include "src/video_adaptive_pacing.h"
 #include "src/video_pacing_policy.h"
 #include "src/video_send.h"
 
@@ -646,6 +647,190 @@ TEST(BurstGuardPolicy, LeavesOrdinaryFramesUnpacedAndSpacesOversizedOrIdrFrames)
   const auto high_br_pace = stream::pacing::burst_guard_packets_per_ms(true, 250, 300000, 1392, 1482);
   ASSERT_TRUE(high_br_pace);
   EXPECT_GT(*high_br_pace, 40u);
+}
+
+TEST(DynamicBurstGuardController, LeavesSmallFramesUnpacedAndSpacesLargeFramesFasterInSubMsBatches) {
+  using namespace std::chrono_literals;
+  using ctrl_t = stream::pacing::burst_guard_controller_t;
+  ctrl_t ctrl;
+  const auto t0 = ctrl_t::time_point {};
+  constexpr int bitrate_kbps = 78988;
+  constexpr std::size_t payload_bytes = 1376;
+  constexpr std::size_t wire_bytes = 1466;
+  constexpr std::uint64_t link_ceiling_bps = 832'000'000ULL;
+
+  // Ordinary small/medium frames stay completely unpaced (0 ms sleep).
+  EXPECT_FALSE(ctrl.plan_frame(false, 12, bitrate_kbps, payload_bytes, wire_bytes, link_ceiling_bps, t0));
+  EXPECT_FALSE(ctrl.plan_frame(false, 79, bitrate_kbps, payload_bytes, wire_bytes, link_ceiling_bps, t0 + 8ms));
+  EXPECT_FALSE(ctrl.plan_frame(true, 47, bitrate_kbps, payload_bytes, wire_bytes, link_ceiling_bps, t0 + 16ms));
+
+  // Initial guarded IDR starts at 350 Mbps with sub-ms batch quantum in [16, 24].
+  const auto plan = ctrl.plan_frame(true, 480, bitrate_kbps, payload_bytes, wire_bytes, link_ceiling_bps, t0 + 24ms);
+  ASSERT_TRUE(plan);
+  EXPECT_EQ(plan->rate_bps, ctrl_t::default_start_bps);
+  EXPECT_GE(plan->batch_packets, 16u);
+  EXPECT_LE(plan->batch_packets, 24u);
+
+  // Verify 480-packet IDR pacing duration is far below legacy 20 pkt/ms (24 ms).
+  const auto dyn_pace = stream::pacing::packet_pace_t::at_rate(plan->rate_bps, wire_bytes);
+  const auto legacy_pace = stream::pacing::packet_pace_t::fixed(20, wire_bytes);
+  EXPECT_LT(dyn_pace.offset(480), legacy_pace.offset(480));
+  EXPECT_LT(dyn_pace.offset(480), 17ms);
+}
+
+TEST(DynamicBurstGuardController, CleanRampReachesCeilingEvenWithSparseDesktopFrames) {
+  using namespace std::chrono_literals;
+  using ctrl_t = stream::pacing::burst_guard_controller_t;
+  ctrl_t ctrl;
+  auto now = ctrl_t::time_point {};
+  constexpr int bitrate_kbps = 78988;
+  constexpr std::size_t payload_bytes = 1376;
+  constexpr std::size_t wire_bytes = 1466;
+  constexpr std::uint64_t link_ceiling_bps = 832'000'000ULL;
+
+  // Initialize and confirm no premature ramp before min_ramp_interval + 3 guarded frames.
+  ASSERT_TRUE(ctrl.plan_frame(true, 200, bitrate_kbps, payload_bytes, wire_bytes, link_ceiling_bps, now));
+  EXPECT_FALSE(ctrl.tick(now + 1000ms, 0, 10u, 3ms).changed);
+
+  // Sparse desktop workload: only 3 guarded frames across each >=1500ms interval ramps +50 Mbps up to 550 Mbps.
+  for (int step = 0; step < 4; ++step) {
+    now += 1600ms;
+    ASSERT_TRUE(ctrl.plan_frame(false, 100, bitrate_kbps, payload_bytes, wire_bytes, link_ceiling_bps, now));
+    ASSERT_TRUE(ctrl.plan_frame(false, 100, bitrate_kbps, payload_bytes, wire_bytes, link_ceiling_bps, now + 8ms));
+    ASSERT_TRUE(ctrl.plan_frame(false, 100, bitrate_kbps, payload_bytes, wire_bytes, link_ceiling_bps, now + 16ms));
+    const auto ev = ctrl.tick(now + 20ms, 0, std::uint32_t(20 + step * 10), 3ms);
+    EXPECT_TRUE(ev.changed);
+    EXPECT_EQ(ev.new_bps, ctrl_t::default_start_bps + std::uint64_t(step + 1) * ctrl_t::ramp_step_bps);
+  }
+  EXPECT_EQ(ctrl.current_bps(), ctrl_t::default_ceiling_bps);
+
+  // At ceiling: further clean frames do not emit spurious changes, and batch stays <= 24 pkts.
+  now += 2000ms;
+  const auto plan_at_cap = ctrl.plan_frame(true, 480, bitrate_kbps, payload_bytes, wire_bytes, link_ceiling_bps, now);
+  ASSERT_TRUE(plan_at_cap);
+  EXPECT_EQ(plan_at_cap->rate_bps, ctrl_t::default_ceiling_bps);
+  EXPECT_GE(plan_at_cap->batch_packets, 16u);
+  EXPECT_LE(plan_at_cap->batch_packets, 24u);
+  EXPECT_FALSE(ctrl.tick(now + 10ms, 0, 100u, 3ms).changed);
+}
+
+TEST(DynamicBurstGuardController, EarlyWarningRecoveredLossCuts30PercentAndHolds5Seconds) {
+  using namespace std::chrono_literals;
+  using ctrl_t = stream::pacing::burst_guard_controller_t;
+  ctrl_t ctrl;
+  auto now = ctrl_t::time_point {};
+  constexpr int bitrate_kbps = 78988;
+  constexpr std::size_t payload_bytes = 1376;
+  constexpr std::size_t wire_bytes = 1466;
+  constexpr std::uint64_t link_ceiling_bps = 832'000'000ULL;
+
+  // Ramp once to 400 Mbps so 30% cut (280 Mbps) stays cleanly above floor (~234.56 Mbps).
+  ASSERT_TRUE(ctrl.plan_frame(true, 200, bitrate_kbps, payload_bytes, wire_bytes, link_ceiling_bps, now));
+  ASSERT_TRUE(ctrl.plan_frame(false, 100, bitrate_kbps, payload_bytes, wire_bytes, link_ceiling_bps, now + 10ms));
+  ASSERT_TRUE(ctrl.plan_frame(false, 100, bitrate_kbps, payload_bytes, wire_bytes, link_ceiling_bps, now + 20ms));
+  now += 1600ms;
+  ASSERT_TRUE(ctrl.tick(now, 0, 10u, 3ms).changed);
+  ASSERT_EQ(ctrl.current_bps(), 400'000'000ULL);
+
+  // Isolated 1-packet FEC recovery does NOT cut.
+  const auto isolated = ctrl.on_fec_block(now + 10ms, 11u, 11u, stream::pacing::fec_block_t::recovered_block(1, 100));
+  EXPECT_FALSE(isolated.changed);
+  EXPECT_EQ(ctrl.current_bps(), 400'000'000ULL);
+
+  // Second 1-packet recovery within 2s (or single block with lost >= 2) triggers 30% cut + 5s hold.
+  const auto cut = ctrl.on_fec_block(now + 100ms, 12u, 12u, stream::pacing::fec_block_t::recovered_block(1, 100));
+  EXPECT_TRUE(cut.changed);
+  EXPECT_EQ(cut.new_bps, 280'000'000ULL);
+
+  // Even with 3+ clean guarded frames during the 5s hold, no ramp before hold expires.
+  for (int i = 0; i < 4; ++i) {
+    ASSERT_TRUE(ctrl.plan_frame(false, 90, bitrate_kbps, payload_bytes, wire_bytes, link_ceiling_bps, now + 2000ms + i * 20ms));
+  }
+  EXPECT_FALSE(ctrl.tick(now + 4600ms, 0, 30u, 3ms).changed);
+
+  // Once 5s hold expires (>= 500 ms after prior tick), clean ramp resumes.
+  const auto resumed = ctrl.tick(now + 5200ms, 0, 35u, 3ms);
+  EXPECT_TRUE(resumed.changed);
+  EXPECT_EQ(resumed.new_bps, 330'000'000ULL);
+
+  // Single block with lost >= 2 also cuts immediately after fence.
+  const auto multi_lost = ctrl.on_fec_block(now + 5300ms, 36u, 36u, stream::pacing::fec_block_t::recovered_block(2, 100));
+  EXPECT_TRUE(multi_lost.changed);
+  EXPECT_EQ(multi_lost.new_bps, 234'560'000ULL);  // Clamped cleanly at floor (~234.56 Mbps).
+}
+
+TEST(DynamicBurstGuardController, SevereLossHalvesToFloorAndFencePreventsMultiBlockDoubleCut) {
+  using namespace std::chrono_literals;
+  using ctrl_t = stream::pacing::burst_guard_controller_t;
+  ctrl_t ctrl;
+  auto now = ctrl_t::time_point {};
+  constexpr int bitrate_kbps = 78988;
+  constexpr std::size_t payload_bytes = 1376;
+  constexpr std::size_t wire_bytes = 1466;
+  constexpr std::uint64_t link_ceiling_bps = 832'000'000ULL;
+
+  // Reach 550 Mbps ceiling.
+  ASSERT_TRUE(ctrl.plan_frame(true, 200, bitrate_kbps, payload_bytes, wire_bytes, link_ceiling_bps, now));
+  for (int step = 0; step < 4; ++step) {
+    now += 1600ms;
+    ASSERT_TRUE(ctrl.plan_frame(false, 90, bitrate_kbps, payload_bytes, wire_bytes, link_ceiling_bps, now));
+    ASSERT_TRUE(ctrl.plan_frame(false, 90, bitrate_kbps, payload_bytes, wire_bytes, link_ceiling_bps, now + 8ms));
+    ASSERT_TRUE(ctrl.plan_frame(false, 90, bitrate_kbps, payload_bytes, wire_bytes, link_ceiling_bps, now + 16ms));
+    ASSERT_TRUE(ctrl.tick(now + 20ms, 0, std::uint32_t(10 + step * 10), 3ms).changed);
+  }
+  ASSERT_EQ(ctrl.current_bps(), 550'000'000ULL);
+
+  // Unrecoverable frame 100 when last_sent=101 halves once (550 -> 275 Mbps).
+  const auto ev1 = ctrl.on_fec_block(now + 50ms, 100u, 101u, stream::pacing::fec_block_t::unrecoverable_block());
+  EXPECT_TRUE(ev1.changed);
+  EXPECT_EQ(ev1.new_bps, 275'000'000ULL);
+
+  // Remaining blocks of frame 100 (and pre-fence frame 101) are ignored by after_frame_ fence.
+  EXPECT_FALSE(ctrl.on_fec_block(now + 51ms, 100u, 101u, stream::pacing::fec_block_t::unrecoverable_block()).changed);
+  EXPECT_FALSE(ctrl.on_fec_block(now + 55ms, 101u, 101u, stream::pacing::fec_block_t::unrecoverable_block()).changed);
+  EXPECT_EQ(ctrl.current_bps(), 275'000'000ULL);
+
+  // Socket send failure on post-fence frame cuts to floor.
+  const auto fail_ev = ctrl.tick(now + 100ms, 1, 105u, 3ms);
+  EXPECT_TRUE(fail_ev.changed);
+  EXPECT_EQ(fail_ev.new_bps, ctrl.floor_bps());
+  EXPECT_EQ(ctrl.floor_bps(), std::uint64_t(20) * wire_bytes * 8000ULL);
+}
+
+TEST(DynamicBurstGuardController, RttQueueingIgnoresInitial500msAndRequiresTwoConsecutiveSpikes) {
+  using namespace std::chrono_literals;
+  using ctrl_t = stream::pacing::burst_guard_controller_t;
+  ctrl_t ctrl;
+  auto now = ctrl_t::time_point {};
+  constexpr int bitrate_kbps = 78988;
+  constexpr std::size_t payload_bytes = 1376;
+  constexpr std::size_t wire_bytes = 1466;
+  constexpr std::uint64_t link_ceiling_bps = 832'000'000ULL;
+
+  ASSERT_TRUE(ctrl.plan_frame(true, 200, bitrate_kbps, payload_bytes, wire_bytes, link_ceiling_bps, now));
+
+  // Unmeasured ENet initial 500 ms RTT must NOT poison min_rtt or cut.
+  EXPECT_FALSE(ctrl.tick(now + 500ms, 0, 5u, 500ms).changed);
+  EXPECT_FALSE(ctrl.min_rtt().has_value());
+  EXPECT_EQ(ctrl.current_bps(), 350'000'000ULL);
+
+  // First real ping establishes min_rtt = 3 ms.
+  EXPECT_FALSE(ctrl.tick(now + 1000ms, 0, 10u, 3ms).changed);
+  ASSERT_TRUE(ctrl.min_rtt().has_value());
+  EXPECT_EQ(*ctrl.min_rtt(), 3ms);
+
+  // Single transient RTT spike (30 ms > 3 + 10 ms) does NOT cut yet.
+  EXPECT_FALSE(ctrl.tick(now + 1500ms, 0, 15u, 30ms).changed);
+  EXPECT_EQ(ctrl.current_bps(), 350'000'000ULL);
+
+  // Returning to 4 ms resets consecutive spike counter.
+  EXPECT_FALSE(ctrl.tick(now + 2000ms, 0, 20u, 4ms).changed);
+
+  // Two consecutive queued RTT samples (> 13 ms) trigger 30% backoff (350 -> 245 Mbps).
+  EXPECT_FALSE(ctrl.tick(now + 2500ms, 0, 25u, 20ms).changed);
+  const auto rtt_cut = ctrl.tick(now + 3000ms, 0, 30u, 22ms);
+  EXPECT_TRUE(rtt_cut.changed);
+  EXPECT_EQ(rtt_cut.new_bps, 245'000'000ULL);
 }
 
 TEST(FecFramePlanPolicy, GracefullyClampsLargeFramesInsteadOfDroppingImmediatelyToZero) {

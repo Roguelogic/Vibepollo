@@ -567,15 +567,99 @@ namespace safe {
       return true;
     }
 
+    struct purge_raise_result_t {
+      bool enqueued = false;
+      bool overflowed = false;
+      std::size_t discarded = 0;
+    };
+
+    /// Atomically purge matching queued entries before enqueuing `value`, and
+    /// report overflow explicitly so callers can trigger recovery (e.g. an IDR)
+    /// instead of silently clearing frames.
+    ///
+    /// On overflow (`_queue.size() >= _max_elements`), `overflow_purge` is run
+    /// first to evict only the caller's own stale queued entries while leaving
+    /// other sessions sharing the queue untouched. If `drop_incoming_on_overflow`
+    /// is true (e.g. a P-frame whose predecessors were just discarded), `value`
+    /// is not enqueued and the caller receives `overflowed = true, enqueued = false`.
+    template<class PrePurgePredicate, class OverflowPurgePredicate>
+    purge_raise_result_t raise_purging(
+      T value,
+      PrePurgePredicate pre_purge,
+      OverflowPurgePredicate overflow_purge,
+      bool drop_incoming_on_overflow = false
+    ) {
+      std::vector<T> discarded_items;
+      purge_raise_result_t result {};
+      {
+        std::lock_guard ul {_lock};
+        if (!_poll_state.running()) {
+          return result;
+        }
+
+        const auto extract_matching = [&](auto &&pred) -> std::size_t {
+          std::size_t removed = 0;
+          auto write = _queue.begin();
+          for (auto read = _queue.begin(); read != _queue.end(); ++read) {
+            if (pred(*read)) {
+              discarded_items.emplace_back(std::move(*read));
+              ++removed;
+            } else {
+              if (write != read) {
+                *write = std::move(*read);
+              }
+              ++write;
+            }
+          }
+          _queue.erase(write, _queue.end());
+          return removed;
+        };
+
+        result.discarded += extract_matching(pre_purge);
+
+        if (_queue.size() >= _max_elements) {
+          result.overflowed = true;
+          result.discarded += extract_matching(overflow_purge);
+          if (drop_incoming_on_overflow || _queue.size() >= _max_elements) {
+            _poll_state.set_ready(!_queue.empty());
+            return result;
+          }
+        }
+
+        _queue.emplace_back(std::move(value));
+        _poll_state.set_ready(true);
+        _cv.notify_all();
+        result.enqueued = true;
+      }
+      return result;
+    }
+
     // Remove one producer's stale messages without disturbing other items
     // sharing this queue (for example controllers in the same stream).
     template<class Predicate>
-    void discard_if(Predicate matches) {
-      std::lock_guard ul {_lock};
-      _queue.erase(std::remove_if(_queue.begin(), _queue.end(), matches), _queue.end());
-      if (_poll_state.running()) {
-        _poll_state.set_ready(!_queue.empty());
+    std::size_t discard_if(Predicate matches) {
+      std::vector<T> discarded_items;
+      std::size_t removed = 0;
+      {
+        std::lock_guard ul {_lock};
+        auto write = _queue.begin();
+        for (auto read = _queue.begin(); read != _queue.end(); ++read) {
+          if (matches(*read)) {
+            discarded_items.emplace_back(std::move(*read));
+            ++removed;
+          } else {
+            if (write != read) {
+              *write = std::move(*read);
+            }
+            ++write;
+          }
+        }
+        _queue.erase(write, _queue.end());
+        if (_poll_state.running()) {
+          _poll_state.set_ready(!_queue.empty());
+        }
       }
+      return removed;
     }
 
     bool peek() {

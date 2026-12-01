@@ -56,6 +56,7 @@ extern "C" {
 #include "video.h"
 #include "video_framerate_policy.h"
 #include "video_encoder_probe_policy.h"
+#include "video_packet_queue.h"
 #include "video_policy.h"
 
 #if defined(__linux__) && defined(SUNSHINE_BUILD_CUDA)
@@ -3142,6 +3143,23 @@ namespace video {
     }
   }
 
+  void enqueue_video_packet(
+    const safe::mail_raw_t::queue_t<packet_t> &packets,
+    packet_t &&packet,
+    void *channel_data,
+    const safe::mail_raw_t::event_t<bool> &idr_events
+  ) {
+    const auto result = packet_queue::enqueue(packets, std::move(packet), channel_data, idr_events);
+    if (result.overflowed) {
+      BOOST_LOG(warning) << "Video packet queue overflow for session [" << channel_data
+                         << "] (discarded " << result.discarded << " queued packets"
+                         << (result.enqueued ? ", enqueued IDR)" : ", dropped incoming frame); requesting IDR");
+    } else if (result.discarded > 0) {
+      BOOST_LOG(debug) << "Purged " << result.discarded
+                       << " stale pre-IDR P-frame(s) for session [" << channel_data << ']';
+    }
+  }
+
   int encode_avcodec(
     int64_t frame_nr,
     avcodec_encode_session_t &session,
@@ -3150,7 +3168,8 @@ namespace video {
     std::optional<std::chrono::steady_clock::time_point> frame_timestamp,
     std::optional<std::chrono::steady_clock::time_point> capture_timestamp,
     std::optional<std::chrono::steady_clock::time_point> host_processing_timestamp,
-    const bool drain = false
+    const bool drain = false,
+    const safe::mail_raw_t::event_t<bool> &idr_events = {}
   ) {
     auto &frame = session.device->frame;
     frame->pts = frame_nr;
@@ -3222,7 +3241,7 @@ namespace video {
       packet->replacements = &session.replacements;
       packet->channel_data = channel_data;
       packet->packet_enqueue_timestamp = std::chrono::steady_clock::now();
-      packets->raise(std::move(packet));
+      enqueue_video_packet(packets, std::move(packet), channel_data, idr_events);
     }
 
     return 0;
@@ -3236,7 +3255,8 @@ namespace video {
     void *channel_data,
     std::optional<std::chrono::steady_clock::time_point> frame_timestamp,
     std::optional<std::chrono::steady_clock::time_point> capture_timestamp,
-    std::optional<std::chrono::steady_clock::time_point> host_processing_timestamp
+    std::optional<std::chrono::steady_clock::time_point> host_processing_timestamp,
+    const safe::mail_raw_t::event_t<bool> &idr_events = {}
   ) {
     auto encoded_frame = session.encode_frame(frame_nr);
     if (encoded_frame.data.empty()) {
@@ -3251,7 +3271,7 @@ namespace video {
     packet->capture_timestamp = capture_timestamp ? capture_timestamp : frame_timestamp;
     packet->host_processing_timestamp = host_processing_timestamp;
     packet->packet_enqueue_timestamp = std::chrono::steady_clock::now();
-    packets->raise(std::move(packet));
+    enqueue_video_packet(packets, std::move(packet), channel_data, idr_events);
 
     return 0;
   }
@@ -3264,7 +3284,8 @@ namespace video {
     void *channel_data,
     std::optional<std::chrono::steady_clock::time_point> frame_timestamp,
     std::optional<std::chrono::steady_clock::time_point> capture_timestamp,
-    std::optional<std::chrono::steady_clock::time_point> host_processing_timestamp
+    std::optional<std::chrono::steady_clock::time_point> host_processing_timestamp,
+    const safe::mail_raw_t::event_t<bool> &idr_events = {}
   ) {
     const platf::vt_frame_metadata_t meta {
       .frame_index = static_cast<uint64_t>(frame_nr),
@@ -3275,14 +3296,26 @@ namespace video {
 
     const int submit_status = session.submit_frame(
       meta,
-      [packets, channel_data](platf::vt_encoded_frame &&encoded_frame, const platf::vt_frame_metadata_t &emitted_meta) {
-        if (encoded_frame.data.empty()) {
+      [packets, channel_data, idr_events](platf::vt_encoded_frame &&encoded_frame, const platf::vt_frame_metadata_t &emitted_meta) {
+        if (encoded_frame.empty()) {
           return;
         }
         if (emitted_meta.frame_index != encoded_frame.frame_index) {
           BOOST_LOG(error) << "VideoToolbox frame index mismatch " << emitted_meta.frame_index << " " << encoded_frame.frame_index;
         }
-        auto packet = std::make_unique<packet_raw_generic>(std::move(encoded_frame.data), encoded_frame.frame_index, encoded_frame.idr);
+        auto packet = (encoded_frame.external_owner && encoded_frame.external_size > 0) ?
+                        std::make_unique<packet_raw_generic>(
+                          std::move(encoded_frame.external_owner),
+                          encoded_frame.external_data,
+                          encoded_frame.external_size,
+                          encoded_frame.frame_index,
+                          encoded_frame.idr
+                        ) :
+                        std::make_unique<packet_raw_generic>(
+                          std::move(encoded_frame.data),
+                          encoded_frame.frame_index,
+                          encoded_frame.idr
+                        );
         packet->channel_data = channel_data;
         packet->frame_timestamp = emitted_meta.frame_timestamp;
         packet->capture_timestamp = emitted_meta.capture_timestamp;
@@ -3290,7 +3323,7 @@ namespace video {
         packet->encoder_submitted_at = emitted_meta.submitted_at;
         packet->encoder_completed_at = emitted_meta.completed_at;
         packet->packet_enqueue_timestamp = std::chrono::steady_clock::now();
-        packets->raise(std::move(packet));
+        enqueue_video_packet(packets, std::move(packet), channel_data, idr_events);
       }
     );
     if (submit_status != 0) {
@@ -3315,7 +3348,8 @@ namespace video {
     amf_encode_session_t &session,
     std::vector<amf::amf_encoded_frame> &encoded_frames,
     safe::mail_raw_t::queue_t<packet_t> &packets,
-    void *channel_data
+    void *channel_data,
+    const safe::mail_raw_t::event_t<bool> &idr_events = {}
   ) {
     for (auto &encoded_frame : encoded_frames) {
       if (encoded_frame.data.empty()) {
@@ -3340,7 +3374,7 @@ namespace video {
       packet->capture_timestamp = ts.capture_timestamp ? ts.capture_timestamp : ts.frame_timestamp;
       packet->host_processing_timestamp = ts.host_processing_timestamp;
       packet->packet_enqueue_timestamp = std::chrono::steady_clock::now();
-      packets->raise(std::move(packet));
+      enqueue_video_packet(packets, std::move(packet), channel_data, idr_events);
     }
   }
 
@@ -3351,7 +3385,8 @@ namespace video {
     void *channel_data,
     std::optional<std::chrono::steady_clock::time_point> frame_timestamp,
     std::optional<std::chrono::steady_clock::time_point> capture_timestamp,
-    std::optional<std::chrono::steady_clock::time_point> host_processing_timestamp
+    std::optional<std::chrono::steady_clock::time_point> host_processing_timestamp,
+    const safe::mail_raw_t::event_t<bool> &idr_events = {}
   ) {
     // A completion can race the pre-conversion output drain. Deliver the older
     // packet first, then give the retained fresh capture one submission attempt
@@ -3377,7 +3412,7 @@ namespace video {
         return 0;
       }
 
-      deliver_amf_frames(frame_nr, session, encoded_frames, packets, channel_data);
+      deliver_amf_frames(frame_nr, session, encoded_frames, packets, channel_data, idr_events);
       if (encode_result.input_accepted || !session.has_fresh_conversion()) {
         return 0;
       }
@@ -3393,21 +3428,22 @@ namespace video {
     void *channel_data,
     std::optional<std::chrono::steady_clock::time_point> frame_timestamp,
     std::optional<std::chrono::steady_clock::time_point> capture_timestamp,
-    std::optional<std::chrono::steady_clock::time_point> host_processing_timestamp
+    std::optional<std::chrono::steady_clock::time_point> host_processing_timestamp,
+    const safe::mail_raw_t::event_t<bool> &idr_events = {}
   ) {
     thread_local logging::min_max_avg_periodic_logger<double> encode_duration_logger(debug, "Video encode call duration", "ms");
     const auto encode_start = std::chrono::steady_clock::now();
     int result = -1;
     if (auto avcodec_session = dynamic_cast<avcodec_encode_session_t *>(&session)) {
-      result = encode_avcodec(frame_nr, *avcodec_session, packets, channel_data, frame_timestamp, capture_timestamp, host_processing_timestamp);
+      result = encode_avcodec(frame_nr, *avcodec_session, packets, channel_data, frame_timestamp, capture_timestamp, host_processing_timestamp, false, idr_events);
 #if !defined(__APPLE__)
     } else if (auto nvenc_session = dynamic_cast<nvenc_encode_session_t *>(&session)) {
-      result = encode_nvenc(frame_nr, *nvenc_session, packets, channel_data, frame_timestamp, capture_timestamp, host_processing_timestamp);
+      result = encode_nvenc(frame_nr, *nvenc_session, packets, channel_data, frame_timestamp, capture_timestamp, host_processing_timestamp, idr_events);
 #endif
     } else if (auto amf_session = dynamic_cast<amf_encode_session_t *>(&session)) {
-      result = encode_amf(frame_nr, *amf_session, packets, channel_data, frame_timestamp, capture_timestamp, host_processing_timestamp);
+      result = encode_amf(frame_nr, *amf_session, packets, channel_data, frame_timestamp, capture_timestamp, host_processing_timestamp, idr_events);
     } else if (auto vt_session = dynamic_cast<vt_encode_session_t *>(&session)) {
-      result = encode_vt(frame_nr, *vt_session, packets, channel_data, frame_timestamp, capture_timestamp, host_processing_timestamp);
+      result = encode_vt(frame_nr, *vt_session, packets, channel_data, frame_timestamp, capture_timestamp, host_processing_timestamp, idr_events);
     }
 
     encode_duration_logger.collect_and_log(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - encode_start).count());
@@ -4943,7 +4979,7 @@ namespace video {
       // then keep draining until that accepted input actually emits.
       const auto now = std::chrono::steady_clock::now();
       const auto dummy_frame_index = static_cast<uint64_t>(frame_nr++);
-      if (encode(dummy_frame_index, *session, packets, channel_data, now, now, now)) {
+      if (encode(dummy_frame_index, *session, packets, channel_data, now, now, now, idr_events)) {
         BOOST_LOG(error) << "Could not encode dummy video packet"sv;
         return native_amf_failure();
       }
@@ -4951,7 +4987,7 @@ namespace video {
       // VideoToolbox emits asynchronously, so a frame's packet only comes out of a later call.
       // Input-only sessions have no later frame, so drain the encoder for it, as AMF does below.
       if (auto *avcodec_session = dynamic_cast<avcodec_encode_session_t *>(session.get());
-          avcodec_session && encode_avcodec(dummy_frame_index, *avcodec_session, packets, channel_data, now, now, now, true)) {
+          avcodec_session && encode_avcodec(dummy_frame_index, *avcodec_session, packets, channel_data, now, now, now, true, idr_events)) {
         BOOST_LOG(error) << "Could not drain the input-only dummy packet"sv;
         return native_amf_failure();
       }
@@ -4966,8 +5002,8 @@ namespace video {
             BOOST_LOG(error) << "AMF failed while accepting the input-only dummy packet"sv;
             return native_amf_failure();
           }
-          deliver_amf_frames(dummy_frame_index, *amf_session, delayed.frames, packets, channel_data);
-          if (encode(dummy_frame_index, *session, packets, channel_data, now, now, now)) {
+          deliver_amf_frames(dummy_frame_index, *amf_session, delayed.frames, packets, channel_data, idr_events);
+          if (encode(dummy_frame_index, *session, packets, channel_data, now, now, now, idr_events)) {
             BOOST_LOG(error) << "Could not resubmit the AMF input-only dummy packet"sv;
             return native_amf_failure();
           }
@@ -4991,7 +5027,7 @@ namespace video {
             BOOST_LOG(error) << "AMF failed while draining the input-only dummy packet"sv;
             return native_amf_failure();
           }
-          deliver_amf_frames(dummy_frame_index, *amf_session, delayed.frames, packets, channel_data);
+          deliver_amf_frames(dummy_frame_index, *amf_session, delayed.frames, packets, channel_data, idr_events);
         }
         if (!amf_session->has_emitted_frame(dummy_frame_index)) {
           BOOST_LOG(error) << "AMF did not emit the input-only dummy packet within 2 seconds"sv;
@@ -5013,7 +5049,7 @@ namespace video {
 
     auto deliver_ready_amf_output = [&]() {
       if (!amf::lifecycle::deliver_ready_output(native_session, [&](auto &frames) {
-            deliver_amf_frames(frame_nr, *native_session, frames, packets, channel_data);
+            deliver_amf_frames(frame_nr, *native_session, frames, packets, channel_data, idr_events);
           })) {
         BOOST_LOG(error) << "AMF failed while delivering ready output"sv;
         native_amf_runtime_failed = true;
@@ -5135,6 +5171,7 @@ namespace video {
       }
 
       if (requested_idr_frame) {
+        packet_queue::purge_non_idr(packets, channel_data);
         session->request_idr_frame();
         consecutive_static_frames = 0;
       }
@@ -5205,7 +5242,7 @@ namespace video {
               delayed_output_failed = true;
               break;
             }
-            deliver_amf_frames(frame_nr, *amf_session, delayed.frames, packets, channel_data);
+            deliver_amf_frames(frame_nr, *amf_session, delayed.frames, packets, channel_data, idr_events);
           }
           if (delayed_output_failed) {
             native_amf_runtime_failed = true;
@@ -5357,7 +5394,7 @@ namespace video {
         continue;
       }
 
-      if (encode(frame_nr++, *session, packets, channel_data, frame_timestamp, capture_timestamp, host_processing_timestamp)) {
+      if (encode(frame_nr++, *session, packets, channel_data, frame_timestamp, capture_timestamp, host_processing_timestamp, idr_events)) {
         BOOST_LOG(error) << "Could not encode video packet"sv;
         native_amf_runtime_failed = native_amf_session;
         break;
@@ -5857,6 +5894,7 @@ namespace video {
           bool idr_requested = false;
           if (ctx->idr_events->peek()) {
             idr_requested = true;
+            packet_queue::purge_non_idr(ctx->packets, ctx->channel_data);
             pos->session->request_idr_frame();
             ctx->idr_events->pop();
           }
@@ -5944,7 +5982,7 @@ namespace video {
             continue;
           }
 
-          if (encode(ctx->frame_nr++, *pos->session, ctx->packets, ctx->channel_data, frame_timestamp, capture_timestamp, host_processing_timestamp)) {
+          if (encode(ctx->frame_nr++, *pos->session, ctx->packets, ctx->channel_data, frame_timestamp, capture_timestamp, host_processing_timestamp, ctx->idr_events)) {
             BOOST_LOG(error) << "Could not encode video packet"sv;
             ctx->shutdown_event->raise(true);
 
@@ -6183,7 +6221,21 @@ namespace video {
       return false;
     }
 
-    std::vector<std::uint8_t> frame;
+    struct pyrowave_frame_pool_t {
+      std::mutex mutex;
+      std::vector<std::unique_ptr<std::vector<std::uint8_t>>> free_buffers;
+    };
+    auto frame_pool = std::make_shared<pyrowave_frame_pool_t>();
+    auto recycle_buffer = [&frame_pool](std::unique_ptr<std::vector<std::uint8_t>> buf) {
+      if (!buf) {
+        return;
+      }
+      buf->clear();
+      std::lock_guard lg {frame_pool->mutex};
+      if (frame_pool->free_buffers.size() < 4) {
+        frame_pool->free_buffers.push_back(std::move(buf));
+      }
+    };
     std::size_t critical_bytes = 0;
     pyrowave::policy::detail_fec_controller_t detail_fec_controller(config.framerate);
 #ifdef SUNSHINE_ENABLE_NV_TRUEHDR
@@ -6225,14 +6277,27 @@ namespace video {
       }
       raise_touch_port_if_geometry_changed(touch_port_event, disp.get(), config);
 
+      std::unique_ptr<std::vector<std::uint8_t>> frame_buf;
+      {
+        std::lock_guard lg {frame_pool->mutex};
+        if (!frame_pool->free_buffers.empty()) {
+          frame_buf = std::move(frame_pool->free_buffers.back());
+          frame_pool->free_buffers.pop_back();
+        }
+      }
+      if (!frame_buf) {
+        frame_buf = std::make_unique<std::vector<std::uint8_t>>();
+      }
+
       const auto submitted_at = std::chrono::steady_clock::now();
       encoder->on_frame(submitted_at);
-      const int result = encoder->encode(*last_img, frame, critical_bytes);
+      const int result = encoder->encode(*last_img, *frame_buf, critical_bytes);
       if (result < 0) {
         BOOST_LOG(error) << "PyroWave: encoding failed; ending the video stream"sv;
         return false;
       }
-      if (result > 0) {
+      if (result > 0 || frame_buf->empty()) {
+        recycle_buffer(std::move(frame_buf));
         continue;
       }
 
@@ -6242,11 +6307,31 @@ namespace video {
       refresh_rtx_hdr_metadata_if_needed(config, nullptr, hdr_event, last_hdr_info, metadata_refresh);
 #endif
 
+      std::shared_ptr<std::vector<std::uint8_t>> frame_owner(
+        frame_buf.release(),
+        [frame_pool](std::vector<std::uint8_t> *buf) {
+          if (!buf) {
+            return;
+          }
+          buf->clear();
+          std::unique_ptr<std::vector<std::uint8_t>> recycled(buf);
+          std::lock_guard lg {frame_pool->mutex};
+          if (frame_pool->free_buffers.size() < 4) {
+            frame_pool->free_buffers.push_back(std::move(recycled));
+          }
+        }
+      );
+
       const auto detail_fec = params.critical_fec && params.framing == pyrowave::policy::framing_e::records ?
-                                detail_fec_controller.observe(frame, submitted_at, config.bitrate) :
+                                detail_fec_controller.observe(*frame_owner, submitted_at, config.bitrate) :
                                 pyrowave::policy::detail_fec_t {};
-      auto packet = std::make_unique<packet_raw_generic>(std::move(frame), frame_nr++, true);
-      frame = {};
+      auto packet = std::make_unique<packet_raw_generic>(
+        frame_owner,
+        frame_owner->data(),
+        frame_owner->size(),
+        frame_nr++,
+        true
+      );
       packet->channel_data = channel_data;
       packet->pyrowave_critical_bytes = critical_bytes;
       packet->pyrowave_detail_fec_percentage = detail_fec.percentage;
