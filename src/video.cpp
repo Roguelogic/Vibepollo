@@ -6179,13 +6179,16 @@ namespace video {
     params.bitrate_kbps = config.bitrate;
     params.framing = config.pyrowave_framing;
     params.packetsize = config.packetsize;
+    params.wire_overhead_bytes = config.pyrowave_wire_overhead_bytes;
     params.critical_fec_percentage = config::stream.pyrowave_critical_fec_percentage;
     params.min_parity_shards = config.pyrowave_min_parity_shards;
     params.direct_usb = config.direct_usb;
     params.critical_fec = !params.direct_usb && params.critical_fec_percentage > 0;
 
-    const int maximum_wire_kbps = config.client_requested_bitrate > 0 ? config.client_requested_bitrate : config.bitrate;
-    const int audio_control_reserve_kbps = std::max(0, maximum_wire_kbps - config.bitrate);
+    constexpr int direct_usb_max_wire_kbps = 2000000;
+    const int initial_wire_kbps = config.client_requested_bitrate > 0 ? config.client_requested_bitrate : config.bitrate;
+    const int maximum_wire_kbps = params.direct_usb ? std::max(direct_usb_max_wire_kbps, initial_wire_kbps) : initial_wire_kbps;
+    const int audio_control_reserve_kbps = std::max(0, initial_wire_kbps - config.bitrate);
 
     auto encoder = pyrowave::host::make_encoder(params, disp);
     if (!encoder) {
@@ -6237,6 +6240,8 @@ namespace video {
       }
     };
     std::size_t critical_bytes = 0;
+    bool prev_was_real_capture = false;
+    std::vector<std::uint8_t> direct_scratch;
     pyrowave::policy::detail_fec_controller_t detail_fec_controller(config.framerate);
 #ifdef SUNSHINE_ENABLE_NV_TRUEHDR
     rtx_hdr_metadata_refresh_state_t metadata_refresh;
@@ -6266,37 +6271,60 @@ namespace video {
 
       std::optional<std::chrono::steady_clock::time_point> frame_timestamp;
       std::optional<std::chrono::steady_clock::time_point> host_processing_timestamp;
-      if (auto img = images->pop(max_frametime)) {
-        if (!is_placeholder_capture_image(*img)) {
+      auto image_wait_budget = max_frametime;
+      if (prev_was_real_capture && max_frametime <= std::chrono::duration<double, std::milli>(20.0)) {
+        // Give WindowServer VSync compositing 50% phase grace before triggering a synthetic
+        // keepalive timeout so real captures arriving slightly late aren't preempted.
+        image_wait_budget = max_frametime + (max_frametime / 2);
+      }
+      if (auto img = images->pop(image_wait_budget)) {
+        const bool real_capture = !is_placeholder_capture_image(*img);
+        if (real_capture) {
           frame_timestamp = img->frame_timestamp;
           host_processing_timestamp = img->host_processing_timestamp;
         }
+        prev_was_real_capture = real_capture;
         last_img = std::move(img);
       } else if (!images->running()) {
         return false;
+      } else {
+        prev_was_real_capture = false;
       }
       raise_touch_port_if_geometry_changed(touch_port_event, disp.get(), config);
 
       std::unique_ptr<std::vector<std::uint8_t>> frame_buf;
-      {
-        std::lock_guard lg {frame_pool->mutex};
-        if (!frame_pool->free_buffers.empty()) {
-          frame_buf = std::move(frame_pool->free_buffers.back());
-          frame_pool->free_buffers.pop_back();
+      auto acquire_pooled_buffer = [&]() {
+        std::unique_ptr<std::vector<std::uint8_t>> buf;
+        {
+          std::lock_guard lg {frame_pool->mutex};
+          if (!frame_pool->free_buffers.empty()) {
+            buf = std::move(frame_pool->free_buffers.back());
+            frame_pool->free_buffers.pop_back();
+          }
         }
-      }
-      if (!frame_buf) {
-        frame_buf = std::make_unique<std::vector<std::uint8_t>>();
-      }
+        if (!buf) {
+          buf = std::make_unique<std::vector<std::uint8_t>>();
+        }
+        return buf;
+      };
 
+      pyrowave::host::encoded_frame_t zero_copy_frame;
+      int result = 0;
       const auto submitted_at = std::chrono::steady_clock::now();
       encoder->on_frame(submitted_at);
-      const int result = encoder->encode(*last_img, *frame_buf, critical_bytes);
+      if (params.direct_usb) {
+        result = encoder->encode_zero_copy(*last_img, direct_scratch, zero_copy_frame, critical_bytes);
+      } else {
+        frame_buf = acquire_pooled_buffer();
+        result = encoder->encode(*last_img, *frame_buf, critical_bytes);
+      }
+      const auto completed_at = std::chrono::steady_clock::now();
       if (result < 0) {
         BOOST_LOG(error) << "PyroWave: encoding failed; ending the video stream"sv;
         return false;
       }
-      if (result > 0 || frame_buf->empty()) {
+      const bool has_zero_copy = zero_copy_frame.owner && zero_copy_frame.data && zero_copy_frame.size > 0;
+      if (result > 0 || (!has_zero_copy && (!frame_buf || frame_buf->empty()) && direct_scratch.empty())) {
         recycle_buffer(std::move(frame_buf));
         continue;
       }
@@ -6307,37 +6335,56 @@ namespace video {
       refresh_rtx_hdr_metadata_if_needed(config, nullptr, hdr_event, last_hdr_info, metadata_refresh);
 #endif
 
-      std::shared_ptr<std::vector<std::uint8_t>> frame_owner(
-        frame_buf.release(),
-        [frame_pool](std::vector<std::uint8_t> *buf) {
-          if (!buf) {
-            return;
-          }
-          buf->clear();
-          std::unique_ptr<std::vector<std::uint8_t>> recycled(buf);
-          std::lock_guard lg {frame_pool->mutex};
-          if (frame_pool->free_buffers.size() < 4) {
-            frame_pool->free_buffers.push_back(std::move(recycled));
-          }
+      pyrowave::policy::detail_fec_t detail_fec {};
+      std::unique_ptr<packet_raw_generic> packet;
+      if (has_zero_copy) {
+        packet = std::make_unique<packet_raw_generic>(
+          std::move(zero_copy_frame.owner),
+          zero_copy_frame.data,
+          zero_copy_frame.size,
+          frame_nr++,
+          true
+        );
+      } else {
+        if (!frame_buf) {
+          frame_buf = acquire_pooled_buffer();
+          frame_buf->swap(direct_scratch);
         }
-      );
+        std::shared_ptr<std::vector<std::uint8_t>> frame_owner(
+          frame_buf.release(),
+          [frame_pool](std::vector<std::uint8_t> *buf) {
+            if (!buf) {
+              return;
+            }
+            buf->clear();
+            std::unique_ptr<std::vector<std::uint8_t>> recycled(buf);
+            std::lock_guard lg {frame_pool->mutex};
+            if (frame_pool->free_buffers.size() < 4) {
+              frame_pool->free_buffers.push_back(std::move(recycled));
+            }
+          }
+        );
 
-      const auto detail_fec = params.critical_fec && params.framing == pyrowave::policy::framing_e::records ?
-                                detail_fec_controller.observe(*frame_owner, submitted_at, config.bitrate) :
-                                pyrowave::policy::detail_fec_t {};
-      auto packet = std::make_unique<packet_raw_generic>(
-        frame_owner,
-        frame_owner->data(),
-        frame_owner->size(),
-        frame_nr++,
-        true
-      );
+        detail_fec = params.critical_fec && params.framing == pyrowave::policy::framing_e::records ?
+                       detail_fec_controller.observe(*frame_owner, submitted_at, config.bitrate) :
+                       pyrowave::policy::detail_fec_t {};
+        packet = std::make_unique<packet_raw_generic>(
+          frame_owner,
+          frame_owner->data(),
+          frame_owner->size(),
+          frame_nr++,
+          true
+        );
+      }
       packet->channel_data = channel_data;
       packet->pyrowave_critical_bytes = critical_bytes;
       packet->pyrowave_detail_fec_percentage = detail_fec.percentage;
       packet->pyrowave_frame_wire_budget = detail_fec.frame_wire_budget;
       packet->frame_timestamp = frame_timestamp;
+      packet->capture_timestamp = frame_timestamp;
       packet->host_processing_timestamp = host_processing_timestamp;
+      packet->encoder_submitted_at = submitted_at;
+      packet->encoder_completed_at = completed_at;
       packet->packet_enqueue_timestamp = std::chrono::steady_clock::now();
       // Replace this session's pending frame when sending falls behind, without
       // discarding frames belonging to other sessions.

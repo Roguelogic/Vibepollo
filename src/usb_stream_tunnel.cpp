@@ -66,7 +66,7 @@ namespace usb_stream_tunnel {
     constexpr std::size_t max_channels = 32;
     constexpr unsigned direct_video_service = 7;
     constexpr std::size_t max_video_queue = 2 * 1024 * 1024;
-    constexpr std::size_t max_raw_video_queue = 8 * 1024 * 1024;
+    constexpr std::size_t max_raw_video_queue = 16 * 1024 * 1024 + 64 * 1024;
 
     std::mutex video_offers_mutex;
     std::unordered_map<std::string, std::weak_ptr<video_channel>> video_offers;
@@ -749,9 +749,14 @@ namespace usb_stream_tunnel {
     }
     // Intra-only raw frames (ProRes / PyroWave) are self-contained: keep at most 1 latest waiting
     // frame behind the frame actively being written so USB backpressure never adds queue latency.
+    std::uint64_t dropped = 0;
     while (!queue_.empty() && (queue_.size() >= 1 || total_size > max_raw_video_queue - queued_bytes_)) {
       queued_bytes_ -= queue_.front().total_size();
       queue_.pop_front();
+      ++dropped;
+    }
+    if (dropped > 0) {
+      dropped_frames_.fetch_add(dropped, std::memory_order_relaxed);
     }
     queued_bytes_ += total_size;
     queue_.push_back(std::move(entry));
@@ -850,6 +855,10 @@ namespace usb_stream_tunnel {
     std::lock_guard lock {mutex_};
     reader_started_ = true;
     ready_.notify_all();
+  }
+
+  std::uint64_t video_channel::take_dropped_frames() {
+    return dropped_frames_.exchange(0, std::memory_order_relaxed);
   }
 
   void video_channel::close() {

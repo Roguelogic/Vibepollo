@@ -437,33 +437,33 @@ size_t packetize(const BlockLayout &layout, Packet *packets, size_t packet_bound
 	auto *input_bitstream = static_cast<const uint32_t *>(mapped_bitstream);
 	auto *output_bitstream = static_cast<uint8_t *>(output_bitstream_);
 
-	size_t num_non_zero_blocks = 0;
-	for (int i = 0; i < layout.block_count_32x32; i++)
-		if (meta[i].num_words != 0)
-			num_non_zero_blocks++;
-
 	BitstreamSequenceHeader header = {};
 	header.width_minus_1 = layout.width - 1;
 	header.height_minus_1 = layout.height - 1;
-	header.sequence = reinterpret_cast<const BitstreamHeader *>(input_bitstream + meta[0].offset_u32)->sequence;
 	header.extended = 1;
 	header.code = BITSTREAM_EXTENDED_CODE_START_OF_FRAME;
-	header.total_blocks = uint32_t(num_non_zero_blocks);
 	header.chroma_resolution = layout.chroma == ChromaSubsampling::Chroma444 ?
 	                           CHROMA_RESOLUTION_444 : CHROMA_RESOLUTION_420;
 
 	if (sizeof(header) > size)
 		return 0;
 
-	memcpy(output_bitstream, &header, sizeof(header));
 	output_offset += sizeof(header);
 	size_in_packet += sizeof(header);
 
+	size_t num_non_zero_blocks = 0;
+	bool have_sequence = false;
 	for (int i = 0; i < layout.block_count_32x32; i++)
 	{
 		size_t packet_size = meta[i].num_words * sizeof(uint32_t);
 		if (!packet_size)
 			continue;
+
+		if (!have_sequence)
+		{
+			header.sequence = reinterpret_cast<const BitstreamHeader *>(input_bitstream + meta[i].offset_u32)->sequence;
+			have_sequence = true;
+		}
 
 		if (size_in_packet + packet_size + padding_size > packet_boundary)
 		{
@@ -474,13 +474,21 @@ size_t packetize(const BlockLayout &layout, Packet *packets, size_t packet_bound
 		}
 
 		if (output_offset + packet_size > size)
+		{
+			header.total_blocks = uint32_t(num_non_zero_blocks);
+			memcpy(output_bitstream, &header, sizeof(header));
 			return num_packets;
+		}
 
 		memcpy(output_bitstream + output_offset, input_bitstream + meta[i].offset_u32, packet_size);
 
 		output_offset += packet_size;
 		size_in_packet += packet_size;
+		num_non_zero_blocks++;
 	}
+
+	header.total_blocks = uint32_t(num_non_zero_blocks);
+	memcpy(output_bitstream, &header, sizeof(header));
 
 	if (size_in_packet)
 		packets[num_packets++] = { packet_offset, size_in_packet };

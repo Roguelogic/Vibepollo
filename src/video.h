@@ -89,6 +89,7 @@ namespace video {
     // PyroWave only (videoFormat 3): the negotiated RTP packet size, which record
     // framing aligns to, and the framing the client asked for in ANNOUNCE.
     int packetsize = 0;
+    std::size_t pyrowave_wire_overhead_bytes = 0;
     pyrowave::policy::framing_e pyrowave_framing = pyrowave::policy::framing_e::records;
     std::size_t pyrowave_min_parity_shards = 2;
     std::uint64_t pyrowave_peer_link_bps = 0;

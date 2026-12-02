@@ -168,6 +168,7 @@ namespace stream {
     std::uint64_t frames_sent;
     std::uint64_t packets_sent;
     std::uint64_t bytes_sent;
+    std::uint64_t video_dropped = 0;
     std::uint32_t idr_requests;
     std::uint32_t invalidate_ref_count;
     std::int64_t client_reported_losses;

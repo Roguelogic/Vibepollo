@@ -19,6 +19,7 @@
 #include <fstream>
 #include <ifaddrs.h>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <sys/stat.h>
@@ -41,6 +42,7 @@
 #include <mach-o/dyld.h>
 #include <net/if.h>
 #include <net/if_dl.h>
+#include <net/if_media.h>
 #include <poll.h>
 #include <pwd.h>
 #include <ScreenCaptureKit/ScreenCaptureKit.h>
@@ -49,12 +51,16 @@
 #include <spawn.h>
 #include <sys/event.h>
 #include <sys/file.h>
+#include <sys/ioctl.h>
 #include <sys/qos.h>
+#include <sys/socket.h>
 #include <sys/statvfs.h>
 #include <sys/wait.h>
 
 // lib includes
 #include <boost/asio/ip/address.hpp>
+#include <boost/asio/ip/address_v4.hpp>
+#include <boost/asio/ip/address_v6.hpp>
 #include <boost/asio/ip/host_name.hpp>
 #include <boost/asio/system_executor.hpp>
 #include <boost/program_options/parsers.hpp>
@@ -3317,6 +3323,245 @@ namespace platf {
     if (need_schedule) {
       schedule_local_pointer_monitor_apply();
     }
+  }
+
+  std::uint64_t routed_link_bps(
+    const boost::asio::ip::address &local,
+    const boost::asio::ip::address &remote,
+    routed_link_info_t *info
+  ) {
+    if (info) {
+      *info = {};
+    }
+
+    auto normalize_addr = [](const boost::asio::ip::address &addr) -> boost::asio::ip::address {
+      if (addr.is_v6() && addr.to_v6().is_v4_mapped()) {
+        return boost::asio::ip::make_address_v4(boost::asio::ip::v4_mapped, addr.to_v6());
+      }
+      return addr;
+    };
+
+    const auto local_norm = normalize_addr(local);
+    const auto remote_norm = normalize_addr(remote);
+
+    auto probe_local_addr = [&]() -> std::optional<boost::asio::ip::address> {
+      if (remote_norm.is_unspecified()) {
+        return std::nullopt;
+      }
+      sockaddr_storage ss {};
+      socklen_t ss_len = 0;
+      if (remote_norm.is_v4()) {
+        auto *sin = reinterpret_cast<sockaddr_in *>(&ss);
+        sin->sin_len = sizeof(sockaddr_in);
+        sin->sin_family = AF_INET;
+        sin->sin_port = htons(9);
+        const auto bytes = remote_norm.to_v4().to_bytes();
+        std::memcpy(&sin->sin_addr, bytes.data(), 4);
+        ss_len = sizeof(sockaddr_in);
+      } else if (remote_norm.is_v6()) {
+        auto *sin6 = reinterpret_cast<sockaddr_in6 *>(&ss);
+        sin6->sin6_len = sizeof(sockaddr_in6);
+        sin6->sin6_family = AF_INET6;
+        sin6->sin6_port = htons(9);
+        const auto bytes = remote_norm.to_v6().to_bytes();
+        std::memcpy(&sin6->sin6_addr, bytes.data(), 16);
+        sin6->sin6_scope_id = remote_norm.to_v6().scope_id();
+        ss_len = sizeof(sockaddr_in6);
+      } else {
+        return std::nullopt;
+      }
+
+      const int fd = ::socket(ss.ss_family, SOCK_DGRAM, 0);
+      if (fd < 0) {
+        return std::nullopt;
+      }
+      std::optional<boost::asio::ip::address> result;
+      if (::connect(fd, reinterpret_cast<const sockaddr *>(&ss), ss_len) == 0) {
+        sockaddr_storage out {};
+        socklen_t out_len = sizeof(out);
+        if (::getsockname(fd, reinterpret_cast<sockaddr *>(&out), &out_len) == 0) {
+          if (out.ss_family == AF_INET) {
+            const auto *sin = reinterpret_cast<const sockaddr_in *>(&out);
+            boost::asio::ip::address_v4::bytes_type b {};
+            std::memcpy(b.data(), &sin->sin_addr, 4);
+            result = boost::asio::ip::address_v4(b);
+          } else if (out.ss_family == AF_INET6) {
+            const auto *sin6 = reinterpret_cast<const sockaddr_in6 *>(&out);
+            boost::asio::ip::address_v6::bytes_type b {};
+            std::memcpy(b.data(), &sin6->sin6_addr, 16);
+            result = boost::asio::ip::address_v6(b, sin6->sin6_scope_id);
+          }
+        }
+      }
+      ::close(fd);
+      return result;
+    };
+
+    auto target_local = probe_local_addr();
+    if (!target_local && !local_norm.is_unspecified()) {
+      target_local = local_norm;
+    }
+    if (!target_local) {
+      return 0;
+    }
+
+    struct ifaddrs *ifap = nullptr;
+    if (::getifaddrs(&ifap) != 0 || !ifap) {
+      if (ifap) {
+        ::freeifaddrs(ifap);
+      }
+      return 0;
+    }
+
+    std::string matched_ifname;
+    for (struct ifaddrs *ifa = ifap; ifa != nullptr; ifa = ifa->ifa_next) {
+      if (!ifa->ifa_addr || !ifa->ifa_name) {
+        continue;
+      }
+      if (!(ifa->ifa_flags & IFF_UP) || !(ifa->ifa_flags & IFF_RUNNING) || (ifa->ifa_flags & IFF_LOOPBACK)) {
+        continue;
+      }
+      if (target_local->is_v4() && ifa->ifa_addr->sa_family == AF_INET) {
+        const auto *sin = reinterpret_cast<const sockaddr_in *>(ifa->ifa_addr);
+        boost::asio::ip::address_v4::bytes_type b {};
+        std::memcpy(b.data(), &sin->sin_addr, 4);
+        if (boost::asio::ip::address_v4(b) == target_local->to_v4()) {
+          matched_ifname = ifa->ifa_name;
+          break;
+        }
+      } else if (target_local->is_v6() && ifa->ifa_addr->sa_family == AF_INET6) {
+        const auto *sin6 = reinterpret_cast<const sockaddr_in6 *>(ifa->ifa_addr);
+        boost::asio::ip::address_v6::bytes_type b {};
+        std::memcpy(b.data(), &sin6->sin6_addr, 16);
+        const auto candidate = boost::asio::ip::address_v6(b, sin6->sin6_scope_id);
+        if (candidate.to_bytes() == target_local->to_v6().to_bytes()) {
+          matched_ifname = ifa->ifa_name;
+          break;
+        }
+      }
+    }
+
+    if (matched_ifname.empty()) {
+      ::freeifaddrs(ifap);
+      return 0;
+    }
+
+    std::uint64_t baudrate_bps = 0;
+    for (struct ifaddrs *ifa = ifap; ifa != nullptr; ifa = ifa->ifa_next) {
+      if (ifa->ifa_addr && ifa->ifa_name &&
+          ifa->ifa_addr->sa_family == AF_LINK &&
+          ifa->ifa_data != nullptr &&
+          matched_ifname == ifa->ifa_name) {
+        const auto *ifd = reinterpret_cast<const struct if_data *>(ifa->ifa_data);
+        baudrate_bps = static_cast<std::uint64_t>(ifd->ifi_baudrate);
+        break;
+      }
+    }
+    ::freeifaddrs(ifap);
+
+    const std::uint32_t if_index = ::if_nametoindex(matched_ifname.c_str());
+    if (info) {
+      info->if_index = if_index;
+      info->alias = matched_ifname;
+    }
+
+    auto has_prefix = [&](std::string_view p) {
+      return matched_ifname.size() >= p.size() && matched_ifname.compare(0, p.size(), p) == 0;
+    };
+    if (has_prefix("lo") || has_prefix("utun") || has_prefix("awdl") || has_prefix("llw") ||
+        has_prefix("bridge") || has_prefix("gif") || has_prefix("stf") || has_prefix("feth") ||
+        has_prefix("anpi") || has_prefix("ap") || has_prefix("p2p") || has_prefix("vnic") ||
+        has_prefix("vmnet") || has_prefix("ipsec")) {
+      return 0;
+    }
+
+    const int media_fd = ::socket(AF_INET, SOCK_DGRAM, 0);
+    if (media_fd >= 0) {
+      struct ifmediareq ifmr {};
+      std::strncpy(ifmr.ifm_name, matched_ifname.c_str(), sizeof(ifmr.ifm_name) - 1);
+      if (::ioctl(media_fd, SIOCGIFMEDIA, &ifmr) == 0) {
+        if (IFM_TYPE(ifmr.ifm_active) == IFM_IEEE80211) {
+          ::close(media_fd);
+          if (info) {
+            info->is_wireless = true;
+          }
+          return 0;
+        }
+        if ((ifmr.ifm_status & IFM_AVALID) && !(ifmr.ifm_status & IFM_ACTIVE)) {
+          ::close(media_fd);
+          return 0;
+        }
+        if ((ifmr.ifm_active & IFM_HDX) != 0) {
+          ::close(media_fd);
+          return 0;
+        }
+        if (IFM_TYPE(ifmr.ifm_active) == IFM_ETHER) {
+          std::uint64_t subtype_bps = 0;
+          switch (IFM_SUBTYPE(ifmr.ifm_active)) {
+            case IFM_1000_T:
+            case IFM_1000_SX:
+            case IFM_1000_LX:
+            case IFM_1000_CX:
+            case IFM_1000_KX:
+            case IFM_1000_SGMII:
+              subtype_bps = 1'000'000'000ULL;
+              break;
+            case IFM_2500_T:
+            case IFM_2500_SX:
+            case IFM_2500_KX:
+            case IFM_2500_X:
+              subtype_bps = 2'500'000'000ULL;
+              break;
+            case IFM_5000_T:
+            case IFM_5000_KR:
+              subtype_bps = 5'000'000'000ULL;
+              break;
+            case IFM_10G_T:
+            case IFM_10G_SR:
+            case IFM_10G_LR:
+            case IFM_10G_CX4:
+            case IFM_10G_KX4:
+            case IFM_10G_KR:
+            case IFM_10G_CR1:
+            case IFM_10G_ER:
+            case IFM_10G_TWINAX:
+            case IFM_10G_TWINAX_LONG:
+            case IFM_10G_LRM:
+            case IFM_10G_SFI:
+            case IFM_10G_AOC:
+              subtype_bps = 10'000'000'000ULL;
+              break;
+            case IFM_25G_PCIE:
+            case IFM_25G_CR:
+            case IFM_25G_KR:
+            case IFM_25G_SR:
+            case IFM_25G_LR:
+            case IFM_25G_ACC:
+            case IFM_25G_AOC:
+            case IFM_25G_T:
+              subtype_bps = 25'000'000'000ULL;
+              break;
+            case IFM_40G_CR4:
+            case IFM_40G_SR4:
+            case IFM_40G_LR4:
+            case IFM_40G_KR4:
+              subtype_bps = 40'000'000'000ULL;
+              break;
+            default:
+              break;
+          }
+          if (subtype_bps >= 2'500'000'000ULL || baudrate_bps == 0) {
+            baudrate_bps = subtype_bps;
+          }
+        }
+      }
+      ::close(media_fd);
+    }
+
+    if (info) {
+      info->transmit_bps = baudrate_bps;
+    }
+    return baudrate_bps;
   }
 }  // namespace platf
 

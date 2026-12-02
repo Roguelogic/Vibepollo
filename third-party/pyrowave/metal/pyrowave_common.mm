@@ -336,12 +336,114 @@ id<MTLBlitCommandEncoder> begin_blit_pass(id<MTLCommandBuffer> cmd, TimestampBat
 bool WaveletPyramid::init(pyrowave_device device, const BlockLayout &layout)
 {
 	const MTLPixelFormat format = wavelet_format(device->precision);
+	const bool chroma_420 = layout.chroma == ChromaSubsampling::Chroma420;
+	const NSUInteger mip0_width = NSUInteger(layout.aligned_width / 2);
+	const NSUInteger mip0_height = NSUInteger(layout.aligned_height / 2);
+
+	if (chroma_420)
+	{
+		// In 4:2:0, mip 0 only holds component 0 (Y); splitting it into a 4-slice
+		// texture and mips 1..4 into a 12-slice texture halves 4:2:0 pyramid memory.
+		MTLTextureDescriptor *mip0_desc = [MTLTextureDescriptor new];
+		mip0_desc.textureType = MTLTextureType2DArray;
+		mip0_desc.pixelFormat = format;
+		mip0_desc.width = mip0_width;
+		mip0_desc.height = mip0_height;
+		mip0_desc.arrayLength = NumFrequencyBandsPerLevel;
+		mip0_desc.mipmapLevelCount = 1;
+		mip0_desc.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite |
+		                  MTLTextureUsagePixelFormatView;
+		mip0_desc.storageMode = MTLStorageModePrivate;
+
+		texture = [device->mtl newTextureWithDescriptor:mip0_desc];
+		if (!texture)
+		{
+			device->log("Failed to allocate 4:2:0 mip-0 wavelet texture.");
+			return false;
+		}
+		texture.label = @"pyrowave-wavelet-mip0";
+
+		MTLTextureDescriptor *coarse_desc = [MTLTextureDescriptor new];
+		coarse_desc.textureType = MTLTextureType2DArray;
+		coarse_desc.pixelFormat = format;
+		coarse_desc.width = std::max<NSUInteger>(1, mip0_width >> 1);
+		coarse_desc.height = std::max<NSUInteger>(1, mip0_height >> 1);
+		coarse_desc.arrayLength = NumFrequencyBandsPerLevel * NumComponents;
+		coarse_desc.mipmapLevelCount = DecompositionLevels - 1;
+		coarse_desc.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite |
+		                    MTLTextureUsagePixelFormatView;
+		coarse_desc.storageMode = MTLStorageModePrivate;
+
+		coarse_texture = [device->mtl newTextureWithDescriptor:coarse_desc];
+		if (!coarse_texture)
+		{
+			device->log("Failed to allocate 4:2:0 coarse wavelet texture.");
+			return false;
+		}
+		coarse_texture.label = @"pyrowave-wavelet-coarse";
+
+		component_layer_views[0][0] =
+				[texture newTextureViewWithPixelFormat:format
+				                          textureType:MTLTextureType2DArray
+				                               levels:NSMakeRange(0, 1)
+				                               slices:NSMakeRange(0, NumFrequencyBandsPerLevel)];
+		component_ll_views[0][0] =
+				[texture newTextureViewWithPixelFormat:format
+				                          textureType:MTLTextureType2D
+				                               levels:NSMakeRange(0, 1)
+				                               slices:NSMakeRange(0, 1)];
+		level_layer_views[0] = component_layer_views[0][0];
+
+		if (!component_layer_views[0][0] || !component_ll_views[0][0])
+		{
+			device->log("Failed to create 4:2:0 mip-0 wavelet texture views.");
+			return false;
+		}
+
+		for (int level = 1; level < DecompositionLevels; level++)
+		{
+			const NSUInteger sub_level = NSUInteger(level - 1);
+			level_layer_views[level] =
+					[coarse_texture newTextureViewWithPixelFormat:format
+					                                 textureType:MTLTextureType2DArray
+					                                      levels:NSMakeRange(sub_level, 1)
+					                                      slices:NSMakeRange(0, NumFrequencyBandsPerLevel * NumComponents)];
+			if (!level_layer_views[level])
+			{
+				device->log("Failed to create wavelet level view.");
+				return false;
+			}
+
+			for (int component = 0; component < NumComponents; component++)
+			{
+				component_layer_views[component][level] =
+						[coarse_texture newTextureViewWithPixelFormat:format
+						                                 textureType:MTLTextureType2DArray
+						                                      levels:NSMakeRange(sub_level, 1)
+						                                      slices:NSMakeRange(NumFrequencyBandsPerLevel * component,
+						                                                         NumFrequencyBandsPerLevel)];
+
+				component_ll_views[component][level] =
+						[coarse_texture newTextureViewWithPixelFormat:format
+						                                 textureType:MTLTextureType2D
+						                                      levels:NSMakeRange(sub_level, 1)
+						                                      slices:NSMakeRange(NumFrequencyBandsPerLevel * component, 1)];
+
+				if (!component_layer_views[component][level] || !component_ll_views[component][level])
+				{
+					device->log("Failed to create wavelet texture views.");
+					return false;
+				}
+			}
+		}
+		return true;
+	}
 
 	MTLTextureDescriptor *desc = [MTLTextureDescriptor new];
 	desc.textureType = MTLTextureType2DArray;
 	desc.pixelFormat = format;
-	desc.width = layout.aligned_width / 2;
-	desc.height = layout.aligned_height / 2;
+	desc.width = mip0_width;
+	desc.height = mip0_height;
 	desc.arrayLength = NumFrequencyBandsPerLevel * NumComponents;
 	desc.mipmapLevelCount = DecompositionLevels;
 	// PixelFormatView is required to take the per component/per level views below.
@@ -360,6 +462,17 @@ bool WaveletPyramid::init(pyrowave_device device, const BlockLayout &layout)
 
 	for (int level = 0; level < DecompositionLevels; level++)
 	{
+		level_layer_views[level] =
+				[texture newTextureViewWithPixelFormat:format
+				                          textureType:MTLTextureType2DArray
+				                               levels:NSMakeRange(level, 1)
+				                               slices:NSMakeRange(0, NumFrequencyBandsPerLevel * NumComponents)];
+		if (!level_layer_views[level])
+		{
+			device->log("Failed to create wavelet level view.");
+			return false;
+		}
+
 		for (int component = 0; component < NumComponents; component++)
 		{
 			component_layer_views[component][level] =

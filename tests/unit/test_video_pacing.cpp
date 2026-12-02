@@ -1,5 +1,6 @@
 #include "../tests_common.h"
 #include "src/stream_protocol.h"
+#include "src/video_pacing_policy.h"
 
 #include <climits>
 #include <limits>
@@ -202,4 +203,110 @@ TEST(VideoPacingTests, InvalidAndExtremeInputsDoNotOverflowOrConsumeCapacity) {
   std::uint64_t used = 17;
   EXPECT_FALSE(stream::reserve_video_pacing_capacity(used, huge));
   EXPECT_EQ(used, 17u);
+}
+
+TEST(VideoPacingTests, PyroWaveBurstGuardPlansSubMsBatchesAndGentlyBacksOffUnprotectedDetail) {
+  using namespace std::chrono_literals;
+  stream::pacing::burst_guard_controller_t guard;
+  auto now = std::chrono::steady_clock::time_point {} + 1s;
+
+  // Initial PyroWave frame at 180 Mbps @ 120 Hz on Wi-Fi / unknown link starts
+  // at 450 Mbps with sub-ms batching (16-24 packets per batch).
+  const auto plan = guard.plan_pyrowave_frame(160, 180000, 120, 1376, 1490, 0ULL, now);
+  EXPECT_EQ(plan.rate_bps, 450'000'000ULL);
+  EXPECT_GE(plan.batch_packets, 16u);
+  EXPECT_LE(plan.batch_packets, 24u);
+
+  // Single-packet loss on an unprotected detail block uses gentle 0.75x backoff (> floor).
+  const auto gentle = guard.on_fec_block(
+    now + 10ms, 10, 11, stream::pacing::fec_block_t::unrecoverable_block(), true, 1);
+  EXPECT_TRUE(gentle.changed);
+  EXPECT_GT(gentle.new_bps, guard.floor_bps());
+  EXPECT_EQ(gentle.new_bps, 450'000'000ULL * 3 / 4);
+
+  // Multi-packet (>=3) loss on an unprotected detail block also uses gentle 0.75x backoff
+  // and short recovered_hold (5s) rather than 0.5x + 8-30s severe hold.
+  const auto gentle_multi = guard.on_fec_block(
+    now + 20ms, 12, 13, stream::pacing::fec_block_t::unrecoverable_block(), true, 4);
+  EXPECT_EQ(gentle_multi.new_bps, std::max(guard.floor_bps(), gentle.new_bps * 3 / 4));
+
+  // Verify short recovered_hold (5s): still held at +4s, resumes ramping after +6s.
+  for (int i = 0; i < 4; ++i) {
+    guard.plan_pyrowave_frame(160, 180000, 120, 1376, 1490, 0ULL, now + 4s);
+  }
+  EXPECT_FALSE(guard.tick(now + 4s, 0, 14, 2ms).changed);
+  for (int i = 0; i < 4; ++i) {
+    guard.plan_pyrowave_frame(160, 180000, 120, 1376, 1490, 0ULL, now + 6s);
+  }
+  const auto ramped = guard.tick(now + 6s, 0, 15, 2ms);
+  EXPECT_TRUE(ramped.changed);
+  EXPECT_GT(ramped.new_bps, gentle_multi.new_bps);
+
+  // Loss on a protected critical block triggers full 0.5x backoff clamped at floor.
+  const auto severe = guard.on_fec_block(
+    now + 7s, 16, 17, stream::pacing::fec_block_t::unrecoverable_block(), false, 4);
+  EXPECT_LE(severe.new_bps, ramped.new_bps);
+  EXPECT_EQ(severe.new_bps, guard.floor_bps());
+}
+
+TEST(VideoPacingTests, PyroWaveBurstGuardStartsAtCeilingOnWiredGigabitPlus) {
+  using namespace std::chrono_literals;
+  const auto now = std::chrono::steady_clock::time_point {} + 1s;
+
+  // Wired 1GbE (80% ceiling = 800 Mbps): starts immediately at ceiling (no 450 Mbps clamp).
+  stream::pacing::burst_guard_controller_t gbe1;
+  const auto plan1 = gbe1.plan_pyrowave_frame(160, 180000, 120, 1376, 1490, 800'000'000ULL, now);
+  EXPECT_EQ(plan1.rate_bps, 800'000'000ULL);
+  EXPECT_EQ(gbe1.current_bps(), 800'000'000ULL);
+
+  // Wired 2.5GbE (80% ceiling = 2 Gbps): starts immediately at 2 Gbps.
+  stream::pacing::burst_guard_controller_t gbe25;
+  const auto plan25 = gbe25.plan_pyrowave_frame(300, 400000, 120, 1376, 1490, 2'000'000'000ULL, now);
+  EXPECT_EQ(plan25.rate_bps, 2'000'000'000ULL);
+  EXPECT_EQ(gbe25.current_bps(), 2'000'000'000ULL);
+
+  // Thunderbolt / 10GbE (80% ceiling = 8 Gbps): starts immediately at 8 Gbps.
+  stream::pacing::burst_guard_controller_t tb;
+  const auto plan_tb = tb.plan_pyrowave_frame(400, 500000, 120, 1376, 1490, 8'000'000'000ULL, now);
+  EXPECT_EQ(plan_tb.rate_bps, 8'000'000'000ULL);
+}
+
+TEST(VideoPacingTests, PyroWaveBurstGuardPreservesBackoffAcrossOversizedFrames) {
+  using namespace std::chrono_literals;
+  constexpr std::uint64_t gbe1_ceiling_bps = 800'000'000ULL;
+  stream::pacing::burst_guard_controller_t guard;
+  const auto now = std::chrono::steady_clock::time_point {} + 1s;
+
+  // 500 Mbps @ 120 Hz on wired 1GbE (80% ceiling = 800 Mbps): starts at 800 Mbps.
+  const auto initial = guard.plan_pyrowave_frame(380, 500000, 120, 1376, 1490, gbe1_ceiling_bps, now);
+  EXPECT_EQ(initial.rate_bps, 800'000'000ULL);
+  EXPECT_EQ(guard.current_bps(), 800'000'000ULL);
+  EXPECT_LT(guard.floor_bps(), 600'000'000ULL);
+
+  // Unprotected detail loss backs off 800 -> 600 Mbps and enters 5s recovered_hold.
+  const auto backoff = guard.on_fec_block(
+    now + 10ms, 10, 11, stream::pacing::fec_block_t::unrecoverable_block(), true, 1);
+  EXPECT_TRUE(backoff.changed);
+  EXPECT_EQ(backoff.old_bps, 800'000'000ULL);
+  EXPECT_EQ(backoff.new_bps, 600'000'000ULL);
+  EXPECT_EQ(guard.current_bps(), 600'000'000ULL);
+
+  // Subsequent oversized frames (500 wire packets, whose single-frame demand exceeds 800 Mbps)
+  // must NOT raise floor_bps_ or clamp current_bps_ back up to 800 Mbps during recovered_hold.
+  for (int sec = 1; sec <= 4; ++sec) {
+    const auto ts = now + std::chrono::seconds {sec};
+    const auto held = guard.plan_pyrowave_frame(500, 500000, 120, 1376, 1490, gbe1_ceiling_bps, ts);
+    EXPECT_EQ(held.rate_bps, 600'000'000ULL);
+    EXPECT_EQ(guard.current_bps(), 600'000'000ULL);
+    EXPECT_LT(guard.floor_bps(), 600'000'000ULL);
+    EXPECT_FALSE(guard.tick(ts, 0, std::uint32_t(11 + sec), 2ms).changed);
+  }
+
+  // Once recovered_hold elapses, clean frames resume controlled +50 Mbps ramping (600 -> 650 Mbps).
+  const auto after_hold = guard.plan_pyrowave_frame(500, 500000, 120, 1376, 1490, gbe1_ceiling_bps, now + 6s);
+  EXPECT_EQ(after_hold.rate_bps, 600'000'000ULL);
+  const auto ramped = guard.tick(now + 6s, 0, 20, 2ms);
+  EXPECT_TRUE(ramped.changed);
+  EXPECT_EQ(ramped.old_bps, 600'000'000ULL);
+  EXPECT_EQ(ramped.new_bps, 650'000'000ULL);
 }

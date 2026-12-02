@@ -117,12 +117,12 @@ TEST(UsbStreamTunnelTest, VideoChannelLifecycleAndOverflow) {
 TEST(UsbStreamTunnelTest, VideoChannelZeroCopyHeaderBatchAndDropOldest) {
   usb_stream_tunnel::video_channel ch;
 
-  // Validation guards: empty, null non-zero header, header exceeding max_header_size, and > 8 MiB payload.
+  // Validation guards: empty, null non-zero header, header exceeding max_header_size, and > max_raw_video_queue payload.
   EXPECT_FALSE(ch.enqueue_latest(nullptr, 0, {}));
   EXPECT_FALSE(ch.enqueue_latest(nullptr, 4, {1, 2, 3}));
   std::array<char, usb_stream_tunnel::video_channel::frame_batch_t::max_header_size + 1> oversized_hdr {};
   EXPECT_FALSE(ch.enqueue_latest(oversized_hdr.data(), oversized_hdr.size(), {1, 2, 3}));
-  std::vector<std::uint8_t> oversized_payload(8 * 1024 * 1024, 0xAA);
+  std::vector<std::uint8_t> oversized_payload(16 * 1024 * 1024 + 64 * 1024, 0xAA);
   const std::array<char, 4> small_hdr {'P', 'R', 'F', 'R'};
   EXPECT_FALSE(ch.enqueue_latest(small_hdr.data(), small_hdr.size(), std::move(oversized_payload)));
   EXPECT_TRUE(ch.active());
@@ -152,6 +152,8 @@ TEST(UsbStreamTunnelTest, VideoChannelZeroCopyHeaderBatchAndDropOldest) {
   ASSERT_TRUE(ch.next_batch(out4));
   EXPECT_EQ(std::string_view(out4.header.data(), out4.header_size), "HDR4");
   EXPECT_EQ(out4.byte_payload, (std::vector<std::uint8_t> {4}));
+  EXPECT_EQ(ch.take_dropped_frames(), 2U);
+  EXPECT_EQ(ch.take_dropped_frames(), 0U);
 }
 
 TEST(UsbStreamTunnelTest, VideoChannelExternalOwnerZeroCopyAndDropLifecycle) {

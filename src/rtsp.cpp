@@ -2626,6 +2626,13 @@ namespace rtsp_stream {
       const bool pyrowave_adaptive_fec = args.contains(pyrowave::protocol::ANNOUNCE_ADAPTIVE_FEC);
       config.monitor.pyrowave_framing = pyrowave::policy::select_framing(pyrowave_adaptive_fec, pyrowave_features);
       config.monitor.packetsize = config.packetsize;
+      {
+        boost::system::error_code remote_ec;
+        const auto remote_ep = socket->sock.remote_endpoint(remote_ec);
+        const std::size_t ip_header_bytes = (!remote_ec && remote_ep.address().is_v6()) ? 40u : 20u;
+        const std::size_t enc_prefix_bytes = (!session->direct_usb_video && (config.encryptionFlagsEnabled & SS_ENC_VIDEO)) ? 32u : 0u;
+        config.monitor.pyrowave_wire_overhead_bytes = 16u + 38u + ip_header_bytes + 8u + enc_prefix_bytes;
+      }
       config.monitor.pyrowave_min_parity_shards = std::max(2, config.minRequiredFecPackets);
       if (const auto it = args.find("x-ss-video[0].pyrowaveLinkMbps"sv); it != args.end()) {
         const auto link_mbps = util::from_view(it->second);
@@ -2693,7 +2700,7 @@ namespace rtsp_stream {
     }
     apply_rtx_hdr_stream_policy(config.monitor);
 
-#if defined(_WIN32) || defined(__linux__)
+#if defined(_WIN32) || defined(__linux__) || defined(__APPLE__)
     if (pyrowave_session) {
       boost::system::error_code local_ec, remote_ec;
       const auto local = socket->sock.local_endpoint(local_ec);

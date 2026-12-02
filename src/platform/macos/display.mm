@@ -1215,9 +1215,14 @@ namespace platf {
     display->env_height = display->height;
 
     if (hwdevice_type == platf::mem_type_e::videotoolbox) {
-      // Pre-configure capture pixel format and output dimensions before captureThread starts SCStream;
-      // otherwise async PARALLEL_ENCODING starts SCStream in 32BGRA SDR before make_vt_encode_device runs.
+      // Pre-configure capture pixel format, Rec.709 SDR preference, and output dimensions before
+      // captureThread starts SCStream; otherwise async PARALLEL_ENCODING starts SCStream in 32BGRA
+      // SDR or default Rec.601 before make_vt_encode_device / configure_pyrowave_display runs.
       const auto colorspace = video::colorspace_from_client_config(config, display->hdr);
+      if ([display->av_capture isKindOfClass:[SCVideo class]]) {
+        SCVideo *sc = static_cast<SCVideo *>(display->av_capture);
+        sc.preferRec709Sdr = (!video::colorspace_is_hdr(colorspace) && colorspace.colorspace == video::colorspace_e::rec709) ? YES : NO;
+      }
       display->av_capture.pixelFormat = vt::capture_pixel_format(config.chromaSamplingType == 1, colorspace.bit_depth == 10, colorspace.full_range);
       if (config.width > 0 && config.height > 0) {
         [display->av_capture setFrameWidth:config.width frameHeight:config.height];
@@ -1266,18 +1271,24 @@ namespace platf {
   }
 
   namespace macos {
-    bool configure_pyrowave_display(display_t &disp, int width, int height, OSType pixel_format, bool hdr) {
+    bool configure_pyrowave_display(display_t &disp, int width, int height, OSType pixel_format, bool hdr, bool rec709_sdr) {
       @autoreleasepool {
         if (auto *av_disp = dynamic_cast<av_display_t *>(&disp)) {
           av_disp->lock_cpu_pixels.store(false, std::memory_order_relaxed);
           if (!av_disp->av_capture) {
             return false;
           }
+          if ([av_disp->av_capture isKindOfClass:[SCVideo class]]) {
+            SCVideo *sc = static_cast<SCVideo *>(av_disp->av_capture);
+            [sc configureWidth:width
+                        height:height
+                   pixelFormat:pixel_format
+                           hdr:(hdr ? YES : NO)
+               preferRec709Sdr:(rec709_sdr ? YES : NO)];
+            return true;
+          }
           if (width > 0 && height > 0) {
             [av_disp->av_capture setFrameWidth:width frameHeight:height];
-          }
-          if ([av_disp->av_capture isKindOfClass:[SCVideo class]]) {
-            static_cast<SCVideo *>(av_disp->av_capture).hdr = hdr;
           }
           av_disp->av_capture.pixelFormat = pixel_format;
           return true;

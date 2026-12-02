@@ -448,7 +448,7 @@ TEST(PyroWavePolicy, DetailFecRequiresSustainedLowCadenceAndSimilarity) {
   auto fast_time = slow_time;
   for (int i = 0; i < 30; ++i) {
     const auto result = slow.observe(frame, slow_time, 100000);
-    if (i < 8) {
+    if (i < 10) {
       EXPECT_EQ(result.percentage, 0);
     } else {
       EXPECT_EQ(result.percentage, 50);
@@ -509,7 +509,7 @@ TEST(PyroWavePolicy, DetailFecIgnoresSequenceAndRecordOrderButDetectsMotion) {
       put_u32(encoded, 0);
     }
     const auto result = controller.observe(encoded, now, 100000);
-    if (i > 8) {
+    if (i > 9) {
       EXPECT_EQ(result.percentage, 50);
     }
     now += microseconds(33333);
@@ -560,7 +560,7 @@ TEST(PyroWavePolicy, DetailFecHandlesSparseBlocksAndDisappearingDetail) {
   auto now = steady_clock::time_point {};
   for (int i = 0; i < 20; ++i) {
     const auto result = controller.observe(frame, now, 100000);
-    if (i > 8) {
+    if (i > 9) {
       EXPECT_EQ(result.percentage, 50);
     }
     now += microseconds(33333);
@@ -885,4 +885,147 @@ TEST(PyroWavePolicy, WireBudgetRejectsInvalidPacketsAndReservesHybridEnvelope) {
   EXPECT_EQ(frame_payload_budget(1, {PACKET_SIZE, 20}), 0u);
   const auto native = frame_payload_budget(100000, {PACKET_SIZE, 20});
   EXPECT_EQ(frame_payload_budget(100000, {PACKET_SIZE, 20, 2, 64}), native - 64);
+}
+
+TEST(PyroWavePolicy, WireBudgetReclaimsObservedCriticalHeadroomAndIPv4Overhead) {
+  const std::size_t wire_allowance = 312'500u; // 300 Mbps at 120 fps
+  const auto legacy = frame_payload_budget(wire_allowance, {PACKET_SIZE, 20, 2, 0, 0u, 0u});
+  const auto observed_crit = frame_payload_budget(wire_allowance, {PACKET_SIZE, 20, 2, 0, 114u, 20u});
+  EXPECT_GT(observed_crit, legacy + 50'000u);
+
+  budget_t budget(120, 300000, max_bitstream_bytes(PACKET_SIZE, false, true), true, wire_budget_t {PACKET_SIZE, 20, 2, 0, 114u, 0u});
+  const auto initial_bytes = budget.bytes_per_frame();
+  budget.set_critical_shards_cap(20u);
+  EXPECT_GT(budget.bytes_per_frame(), initial_bytes + 50'000u);
+}
+
+TEST(PyroWavePolicy, DetailFecSkipsSingleSlowFrameAndFivePercentJitter) {
+  using namespace std::chrono;
+  detail_fec_controller_t controller(120);
+  const auto frame = make_bitstream(std::vector<std::uint32_t>(10, 12));
+  auto now = steady_clock::time_point {};
+
+  // 4% jitter (<= 5%) must never engage detail FEC even over a full second.
+  const auto jitter_step = microseconds(8666);  // 1.04x of 8333us
+  for (int i = 0; i < 120; ++i) {
+    EXPECT_EQ(controller.observe(frame, now, 100000).percentage, 0);
+    now += jitter_step;
+  }
+
+  // Alternating single slow frame (> 1.05x) followed by a normal frame must never engage.
+  for (int i = 0; i < 30; ++i) {
+    now += microseconds(33333);
+    EXPECT_EQ(controller.observe(frame, now, 100000).percentage, 0);
+    now += microseconds(8333);
+    EXPECT_EQ(controller.observe(frame, now, 100000).percentage, 0);
+  }
+}
+
+TEST(PyroWavePolicy, WriteRecordFrameFromMappedMatchesWriteRecordFrameExact) {
+  const auto words = random_block_words(400, 1337);
+  auto reference_bs = make_bitstream(words, 1920, 1080, false);
+  // Set non-zero 3-bit sequence number 5 on the sequence header and every block record.
+  reference_bs[3] = (reference_bs[3] & 0x8fu) | (5u << 4);
+  std::vector<std::uint8_t> packed_from_meta = reference_bs;
+
+  // Build synthetic mapped_metadata (with block 0 omitted as empty!) and reverse-ordered
+  // mapped_bitstream offsets to mirror GPU atomic allocation order.
+  struct raw_meta_t {
+    std::uint32_t offset_u32;
+    std::uint32_t num_words;
+  };
+  std::vector<std::uint32_t> record_offsets;
+  std::vector<std::uint32_t> record_words;
+  for (std::size_t pos = 8; pos < reference_bs.size();) {
+    const auto w0 = get_u32(reference_bs.data() + pos);
+    const auto nw = (w0 >> 16) & 0xfffu;
+    record_offsets.push_back(std::uint32_t(pos));
+    record_words.push_back(nw);
+    pos += std::size_t(nw) * 4;
+  }
+
+  // Strip block 0 from reference_bs so block 0 is omitted (testing non-zero sequence lookup!).
+  std::vector<std::uint8_t> ref_no_blk0;
+  ref_no_blk0.insert(ref_no_blk0.end(), reference_bs.begin(), reference_bs.begin() + 8);
+  ref_no_blk0[4] = std::uint8_t((words.size() - 1) & 0xffu);
+  ref_no_blk0[5] = std::uint8_t(((words.size() - 1) >> 8) & 0xffu);
+  for (std::size_t i = 1; i < record_offsets.size(); ++i) {
+    const auto *rec = reference_bs.data() + record_offsets[i];
+    const auto len = std::size_t(record_words[i]) * 4;
+    for (std::size_t k = 0; k < len; ++k) {
+      ref_no_blk0.push_back(k == 3 ? ((rec[k] & 0x8fu) | (5u << 4)) : rec[k]);
+    }
+  }
+
+  std::vector<std::uint8_t> mapped_bs;
+  std::vector<std::uint8_t> mapped_meta(words.size() * sizeof(raw_meta_t), 0);
+  // Place blocks in reverse order inside mapped_bs.
+  for (std::size_t idx = words.size(); idx-- > 1;) {
+    const auto word_offset = std::uint32_t(mapped_bs.size() / 4);
+    const auto *rec = reference_bs.data() + record_offsets[idx];
+    const auto len = std::size_t(record_words[idx]) * 4;
+    for (std::size_t k = 0; k < len; ++k) {
+      mapped_bs.push_back(k == 3 ? ((rec[k] & 0x8fu) | (5u << 4)) : rec[k]);
+    }
+    auto *m = mapped_meta.data() + idx * 8;
+    m[0] = std::uint8_t(word_offset & 0xffu);
+    m[1] = std::uint8_t((word_offset >> 8) & 0xffu);
+    m[2] = std::uint8_t((word_offset >> 16) & 0xffu);
+    m[3] = std::uint8_t((word_offset >> 24) & 0xffu);
+    m[4] = std::uint8_t(record_words[idx] & 0xffu);
+    m[5] = std::uint8_t((record_words[idx] >> 8) & 0xffu);
+  }
+
+  std::vector<std::uint8_t> expected_out;
+  std::vector<std::uint8_t> mapped_out;
+  const auto expected_stats = write_record_frame(ref_no_blk0, SHARD, expected_out);
+  const auto mapped_stats = write_record_frame_from_mapped(mapped_bs, mapped_meta, 1920, 1080, false, SHARD, mapped_out);
+  ASSERT_TRUE(expected_stats);
+  ASSERT_TRUE(mapped_stats);
+  EXPECT_EQ(mapped_out, expected_out);
+  EXPECT_EQ(mapped_stats->block_records, expected_stats->block_records);
+  EXPECT_EQ(mapped_stats->padding_records, expected_stats->padding_records);
+  EXPECT_EQ(mapped_stats->padding_bytes, expected_stats->padding_bytes);
+  EXPECT_EQ(mapped_stats->oversized_records, expected_stats->oversized_records);
+  EXPECT_EQ(mapped_stats->reordered_records, expected_stats->reordered_records);
+  EXPECT_EQ(mapped_stats->critical_bytes, expected_stats->critical_bytes);
+
+  // Buffer overload of record_start_shards matches vector<bool> overload.
+  const auto expected_starts = record_start_shards(mapped_out, SHARD);
+  std::vector<std::uint8_t> reusable_starts;
+  record_start_shards(mapped_out, SHARD, reusable_starts);
+  ASSERT_EQ(reusable_starts.size(), expected_starts.size());
+  for (std::size_t i = 0; i < expected_starts.size(); ++i) {
+    EXPECT_EQ(reusable_starts[i] != 0, expected_starts[i]);
+  }
+
+  // Tight frame_limit fallback matches write_record_frame.
+  expected_out.clear();
+  mapped_out.clear();
+  const auto lim_expected = write_record_frame(ref_no_blk0, SHARD, expected_out, ref_no_blk0.size());
+  const auto lim_mapped = write_record_frame_from_mapped(mapped_bs, mapped_meta, 1920, 1080, false, SHARD, mapped_out, ref_no_blk0.size());
+  ASSERT_TRUE(lim_expected);
+  ASSERT_TRUE(lim_mapped);
+  EXPECT_EQ(mapped_out, expected_out);
+  EXPECT_EQ(lim_mapped->critical_bytes, lim_expected->critical_bytes);
+  EXPECT_FALSE(write_record_frame_from_mapped(mapped_bs, mapped_meta, 1920, 1080, false, SHARD, mapped_out, ref_no_blk0.size() - 1));
+}
+
+TEST(PyroWavePolicy, BudgetNominalBytesSurvivesShortKeepaliveInterval) {
+  using namespace std::chrono_literals;
+  budget_t budget(120, 100000, max_bitstream_bytes(PACKET_SIZE, false, true), true, wire_budget_t {PACKET_SIZE, 20});
+  const auto nominal = budget.nominal_bytes_per_frame();
+  EXPECT_GT(nominal, 0u);
+  EXPECT_EQ(budget.bytes_per_frame(), nominal);
+
+  const auto t0 = std::chrono::steady_clock::time_point {} + 1s;
+  budget.on_frame(t0);
+  // Simulate a real motion frame arriving 1 ms after a keepalive timeout.
+  budget.on_frame(t0 + 1ms);
+  EXPECT_LT(budget.bytes_per_frame(), nominal);
+  // nominal_bytes_per_frame() remains intact so the host does not drop the frame.
+  EXPECT_EQ(budget.nominal_bytes_per_frame(), nominal);
+
+  budget.set_bitrate(200000);
+  EXPECT_GT(budget.nominal_bytes_per_frame(), nominal);
 }

@@ -4545,7 +4545,7 @@ namespace nvhttp {
     // throughput. Unknown, wireless, and virtual routes report zero.
     if (pair_status && advertised_video.pyrowave_mode >= 2) {
       std::uint64_t link_bps = 0;
-#if defined(_WIN32) || defined(__linux__)
+#if defined(_WIN32) || defined(__linux__) || defined(__APPLE__)
       link_bps = platf::routed_link_bps(local_endpoint.address(), request->remote_endpoint().address());
 #endif
       tree.put("root.PyroWaveHostLinkMbps", link_bps / 1'000'000);

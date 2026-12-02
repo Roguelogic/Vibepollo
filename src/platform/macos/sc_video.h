@@ -36,6 +36,9 @@ bool macos_sc_sample_screen_rect(CMSampleBufferRef sample_buffer, double *x, dou
 /// Capture HDR, in BT.2020 with the PQ transfer function, when the pixel format is 10-bit. Needs macOS 15.
 @property (nonatomic, assign) BOOL hdr;
 
+/// Prefer Rec. 709 color matrix when capturing 8-bit 4:2:0 SDR frames (420v / 420f).
+@property (nonatomic, assign) BOOL preferRec709Sdr;
+
 /// Deliver frames directly on SCStream's sampleQueue without bouncing through a second GCD queue.
 @property (nonatomic, assign) BOOL directDelivery;
 
@@ -43,6 +46,11 @@ bool macos_sc_sample_screen_rect(CMSampleBufferRef sample_buffer, double *x, dou
 @property (atomic, copy) NSString *stopReason;
 
 - (id)initWithDisplay:(CGDirectDisplayID)displayID frameRate:(int)frameRate;
+- (void)configureWidth:(int)frameWidth
+                height:(int)frameHeight
+           pixelFormat:(OSType)pixelFormat
+                   hdr:(BOOL)hdr
+       preferRec709Sdr:(BOOL)preferRec709Sdr;
 - (dispatch_semaphore_t)capture:(FrameCallbackBlock)frameCallback;
 
 @end

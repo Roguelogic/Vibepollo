@@ -75,6 +75,7 @@ namespace usb_stream_tunnel {
     bool active() const;
     bool wait_for_reader(std::chrono::milliseconds timeout);
     void reader_started();
+    std::uint64_t take_dropped_frames();
     void close();
 
     std::atomic_bool claimed {false};
@@ -86,6 +87,7 @@ namespace usb_stream_tunnel {
     std::condition_variable ready_;
     std::deque<frame_batch_t> queue_;
     std::size_t queued_bytes_ = 0;
+    std::atomic<std::uint64_t> dropped_frames_ {0};
     bool closed_ = false;
     bool reader_started_ = false;
   };

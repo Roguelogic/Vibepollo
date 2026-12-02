@@ -38,6 +38,7 @@ namespace pyrowave::host {
     int bitrate_kbps = 0;  ///< Video wire budget (audio and control overhead removed).
     policy::framing_e framing = policy::framing_e::records;
     int packetsize = 0;  ///< Negotiated RTP packet size, for record alignment.
+    std::size_t wire_overhead_bytes = 0;  ///< Per-packet IP/UDP/Ethernet/cipher overhead; 0 = conservative default.
     int critical_fec_percentage = 0;
     std::size_t min_parity_shards = 2;
     bool critical_fec = false;  ///< Adds critical FEC; record framing also keeps a stable image budget for adaptive detail FEC.
@@ -48,7 +49,14 @@ namespace pyrowave::host {
     if (params.framing != policy::framing_e::records) {
       return std::nullopt;
     }
-    return policy::wire_budget_t {params.packetsize, params.critical_fec_percentage, params.min_parity_shards, 0u};
+    return policy::wire_budget_t {
+      params.packetsize,
+      params.critical_fec_percentage,
+      params.min_parity_shards,
+      0u,
+      params.wire_overhead_bytes,
+      0u
+    };
   }
 
   /// Maximum native bitstream size allowed by the negotiated transport.
@@ -56,6 +64,12 @@ namespace pyrowave::host {
     return policy::max_bitstream_bytes(params.packetsize,
       params.framing == policy::framing_e::length_prefixed, params.critical_fec);
   }
+
+  struct encoded_frame_t {
+    std::shared_ptr<const void> owner;
+    const std::uint8_t *data = nullptr;
+    std::size_t size = 0;
+  };
 
   class encoder_t {
   public:
@@ -69,6 +83,22 @@ namespace pyrowave::host {
      *         when this frame was skipped but the session can continue.
      */
     virtual int encode(platf::img_t &img, std::vector<std::uint8_t> &out, std::size_t &critical_bytes) = 0;
+
+    /**
+     * @brief Encode one captured image, returning a zero-copy leased buffer when supported.
+     *
+     * Falls back to populating `scratch` via `encode()` if zero-copy is unavailable for the
+     * active transport or platform.
+     */
+    virtual int encode_zero_copy(
+      platf::img_t &img,
+      std::vector<std::uint8_t> &scratch,
+      encoded_frame_t &out,
+      std::size_t &critical_bytes
+    ) {
+      out = {};
+      return encode(img, scratch, critical_bytes);
+    }
 
     /// Apply a new encoder bitrate (dynamic bitrate); only the per-frame budget changes.
     virtual void set_bitrate(int bitrate_kbps) = 0;

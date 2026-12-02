@@ -18,6 +18,7 @@
 #import <IOSurface/IOSurfaceRef.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <memory>
 #include <stdlib.h>
@@ -38,19 +39,30 @@ struct DwtPush
 };
 static_assert(sizeof(DwtPush) == 24, "DwtPush layout mismatch.");
 
-struct QuantPush
+struct QuantAnalyzePush
 {
 	int32_t resolution[2];
 	int32_t resolution_8x8_blocks[2];
 	float inv_resolution[2];
 	float input_layer;
 	float quant_resolution;
-	int32_t block_offset;
-	int32_t block_stride;
+	int32_t block_offset_8x8;
+	int32_t block_stride_8x8;
 	float rdo_distortion_scale;
-	float padding;
+	int32_t block_offset_32x32;
+	int32_t block_stride_32x32;
+	uint32_t num_blocks_aligned;
+	uint32_t block_index_shamt;
+	uint32_t frame_gen;
 };
-static_assert(sizeof(QuantPush) == 48, "QuantPush layout mismatch.");
+static_assert(sizeof(QuantAnalyzePush) == 64, "QuantAnalyzePush layout mismatch.");
+
+struct CompactBlockStats
+{
+	uint16_t num_planes;
+	uint16_t payload_cost[15];
+};
+static_assert(sizeof(CompactBlockStats) == 32, "CompactBlockStats layout mismatch.");
 
 struct ClearScratchPush
 {
@@ -58,21 +70,6 @@ struct ClearScratchPush
 	uint32_t quant_words;
 };
 static_assert(sizeof(ClearScratchPush) == 8, "ClearScratchPush layout mismatch.");
-
-struct AnalyzePush
-{
-	int32_t resolution[2];
-	int32_t resolution_8x8_blocks[2];
-	int32_t block_offset_8x8;
-	int32_t block_stride_8x8;
-	int32_t block_offset_32x32;
-	int32_t block_stride_32x32;
-	uint32_t total_wg_count;
-	uint32_t num_blocks_aligned;
-	uint32_t block_index_shamt;
-	uint32_t frame_gen;
-};
-static_assert(sizeof(AnalyzePush) == 48, "AnalyzePush layout mismatch.");
 
 struct ResolvePush
 {
@@ -82,19 +79,72 @@ struct ResolvePush
 };
 static_assert(sizeof(ResolvePush) == 12, "ResolvePush layout mismatch.");
 
-struct BlockPackingPush
+struct BandPackingDesc
 {
-	int32_t resolution[2];
+	uint32_t tg_start;
+	uint32_t tg_end;
+	uint32_t wg_x;
+	uint32_t quant_resolution_code;
 	int32_t resolution_32x32_blocks[2];
 	int32_t resolution_8x8_blocks[2];
-	uint32_t quant_resolution_code;
-	uint32_t sequence_code;
 	int32_t block_offset_32x32;
 	int32_t block_stride_32x32;
 	int32_t block_offset_8x8;
 	int32_t block_stride_8x8;
 };
-static_assert(sizeof(BlockPackingPush) == 48, "BlockPackingPush layout mismatch.");
+static_assert(sizeof(BandPackingDesc) == 48, "BandPackingDesc layout mismatch.");
+
+struct BitstreamSummary
+{
+	uint32_t total_words;
+	uint32_t num_non_zero_blocks;
+};
+static_assert(sizeof(BitstreamSummary) == 8, "BitstreamSummary layout mismatch.");
+
+struct BlockPackingPush
+{
+	uint32_t sequence_code;
+	uint32_t num_bands;
+};
+static_assert(sizeof(BlockPackingPush) == 8, "BlockPackingPush layout mismatch.");
+
+struct QuantPackQ0Push
+{
+	int32_t resolution_8x8_blocks[2];
+	float inv_resolution[2];
+	uint32_t band_desc_offset;
+	uint32_t sequence_code;
+	uint32_t max_bitstream_words;
+	uint32_t _pad;
+};
+static_assert(sizeof(QuantPackQ0Push) == 32, "QuantPackQ0Push layout mismatch.");
+
+struct LevelBandPackDesc
+{
+	uint32_t input_layer;
+	float quant_resolution;
+	uint32_t quant_resolution_code;
+	int32_t block_offset_32x32;
+	int32_t block_stride_32x32;
+};
+static_assert(sizeof(LevelBandPackDesc) == 20, "LevelBandPackDesc layout mismatch.");
+
+enum class Q0FastPathMode
+{
+	Auto,
+	Disabled,
+	Always,
+};
+
+Q0FastPathMode requested_q0_mode()
+{
+	const char *env = getenv("PYROWAVE_Q0_FAST_PATH");
+	if (!env || env[0] == '\0')
+		return Q0FastPathMode::Auto;
+	if (env[0] == '0')
+		return Q0FastPathMode::Disabled;
+	return Q0FastPathMode::Always;
+}
 
 //////
 // Initial quantization resolution. Pure float math lifted from
@@ -243,11 +293,46 @@ struct InputTextures
 };
 
 // Caches Metal texture wrappers (and interleaved chroma views) keyed by IOSurfaceID.
-// ScreenCaptureKit reuses a small ring of IOSurfaces (queueDepth = 8) and repeats the
-// same surface while idle; keeping the MTLTexture wrappers alive does not increment
-// IOSurfaceGetUseCount (so SCStream still recycles surfaces normally), while keeping
-// the IOGPU mapping hot and preventing the kernel from reassigning a cached IOSurfaceID.
-constexpr size_t SurfaceCacheSize = 12;
+// ScreenCaptureKit reuses a ring of IOSurfaces and repeats the same surface while idle;
+// keeping the MTLTexture wrappers alive does not increment IOSurfaceGetUseCount (so
+// SCStream still recycles surfaces normally), while keeping the IOGPU mapping hot and
+// preventing the kernel from reassigning a cached IOSurfaceID.
+constexpr size_t SurfaceCacheSize = 32;
+
+constexpr size_t BitstreamRingSize = 4;
+// Reserve 256 bytes before the GPU payload so an 8-byte BitstreamSequenceHeader can be
+// written immediately before the payload at byte 248 while keeping GPU payload aligned to 256.
+constexpr size_t BitstreamPayloadByteOffset = 256;
+constexpr size_t BitstreamSeqHeaderByteOffset = BitstreamPayloadByteOffset - sizeof(BitstreamSequenceHeader);
+static_assert(BitstreamSeqHeaderByteOffset == 248, "Expected 248-byte sequence header offset.");
+
+struct BitstreamRingSlot
+{
+	id<MTLBuffer> buffer;
+	std::atomic<uint32_t> lease_count{0};
+};
+
+struct BitstreamLease
+{
+	std::shared_ptr<BitstreamRingSlot> slot;
+};
+
+void release_bitstream_lease(void *owner)
+{
+	if (!owner)
+		return;
+	auto *lease = static_cast<BitstreamLease *>(owner);
+	if (lease->slot)
+		lease->slot->lease_count.fetch_sub(1, std::memory_order_release);
+	delete lease;
+}
+
+size_t bitstream_payload_capacity(id<MTLBuffer> buffer)
+{
+	if (!buffer || buffer.length <= BitstreamPayloadByteOffset)
+		return 0;
+	return buffer.length - BitstreamPayloadByteOffset;
+}
 
 struct CachedSurface
 {
@@ -275,9 +360,20 @@ struct pyrowave_encoder_opaque
 	id<MTLBuffer> payload_data;
 	id<MTLBuffer> quant_buffer;
 
-	// Results. Shared storage so the packet queries can read them without a copy.
+	// Prebuilt band table for 1-dispatch block packing + O(1) GPU summary + shared results.
+	id<MTLBuffer> band_packing_buffer;
+	id<MTLBuffer> q0_band_desc_buffer;
+	id<MTLBuffer> summary_buffer;
 	id<MTLBuffer> bitstream_meta;
 	id<MTLBuffer> bitstream;
+	uint32_t num_packing_bands = 0;
+	uint32_t total_packing_tgs = 0;
+	uint32_t q0_level_band_offset[DecompositionLevels] = {};
+	uint32_t q0_level_band_count[DecompositionLevels] = {};
+
+	std::shared_ptr<BitstreamRingSlot> bitstream_ring[BitstreamRingSize];
+	size_t bitstream_ring_cursor = 0;
+	std::shared_ptr<BitstreamRingSlot> current_bitstream_slot;
 
 	// Input textures for the CPU entry point and cached IOSurface wrappers for the GPU entry point.
 	InputTextures cpu_input;
@@ -289,6 +385,13 @@ struct pyrowave_encoder_opaque
 	// something to block on.
 	id<MTLCommandBuffer> pending;
 	bool have_result = false;
+	bool pending_used_q0_fast_path = false;
+	size_t pending_target_size = 0;
+	uint32_t pending_target_payload_words = 0;
+
+	size_t q0_last_target_size = 0;
+	uint32_t q0_overflow_streak = 0;
+	uint32_t q0_skip_remaining = 0;
 
 #ifdef PYROWAVE_METAL_BENCH_HOOKS
 	double bench_last_gpu_ms = 0.0;
@@ -336,10 +439,22 @@ bool ensure_encode_pipelines(pyrowave_device device)
 	{
 		// Indexed by DCShift, which converts the unorm input planes into the signed
 		// range the wavelet transform works in.
-		for (int i = 0; i < 2; i++)
+		if (device->precision == 1)
 		{
-			device->dwt_pipeline[i] = create_pipeline_bool_constant(
-					device, library, "pyrowave_dwt", DwtThreadgroupSize, 0, i != 0);
+			device->dwt_pipeline[0] = nil;
+			device->dwt_pipeline[1] = create_pipeline_bool_constant(
+					device, library, "pyrowave_dwt", DwtThreadgroupSize, 0, true);
+			device->dwt_batched_pipeline = create_pipeline(
+					device, library, "pyrowave_dwt_batched", DwtThreadgroupSize);
+		}
+		else
+		{
+			device->dwt_batched_pipeline = nil;
+			for (int i = 0; i < 2; i++)
+			{
+				device->dwt_pipeline[i] = create_pipeline_bool_constant(
+						device, library, "pyrowave_dwt", DwtThreadgroupSize, 0, i != 0);
+			}
 		}
 	}
 
@@ -361,10 +476,10 @@ bool ensure_encode_pipelines(pyrowave_device device)
 	// SkipQuantScale is function constant 1 and wants its default of false, but Metal
 	// will not build a pipeline from an unspecialized function that declares any
 	// constants, so it has to be set explicitly.
-	if (auto *library = compile_library(device, wavelet_quant_msl_source, "wavelet_quant"))
+	if (auto *library = compile_library(device, wavelet_quant_msl_source, "wavelet_quant_analyze"))
 	{
-		device->quant_pipeline = create_pipeline_bool_constant(
-				device, library, "pyrowave_wavelet_quant", QuantThreadgroupSize, 1, false);
+		device->quant_analyze_pipeline = create_pipeline_bool_constant(
+				device, library, "pyrowave_wavelet_quant_analyze", QuantThreadgroupSize, 1, false);
 	}
 
 	struct
@@ -376,8 +491,8 @@ bool ensure_encode_pipelines(pyrowave_device device)
 	} const simple[] = {
 		{ &device->clear_scratch_pipeline, clear_scratch_msl_source,
 		  "pyrowave_clear_scratch", ClearScratchThreadgroupSize },
-		{ &device->analyze_pipeline, analyze_rate_control_msl_source,
-		  "pyrowave_analyze_rate_control", AnalyzeThreadgroupSize },
+		{ &device->quant_pack_q0_pipeline, quant_pack_q0_msl_source,
+		  "pyrowave_quant_pack_q0", QuantPackQ0ThreadgroupSize },
 		{ &device->analyze_finalize_pipeline, analyze_rate_control_finalize_msl_source,
 		  "pyrowave_analyze_rate_control_finalize", AnalyzeFinalizeThreadgroupSize },
 		{ &device->block_packing_pipeline, block_packing_msl_source,
@@ -405,14 +520,33 @@ bool ensure_encode_pipelines(pyrowave_device device)
 	}
 
 	id<MTLComputePipelineState> const required[] = {
-		device->clear_scratch_pipeline, device->dwt_pipeline[0], device->dwt_pipeline[1], device->quant_pipeline,
-		device->analyze_pipeline, device->analyze_finalize_pipeline,
-		device->resolve_pipeline, device->block_packing_pipeline,
+		device->clear_scratch_pipeline,
+		device->precision == 1 ? device->dwt_batched_pipeline : device->dwt_pipeline[0],
+		device->dwt_pipeline[1],
+		device->quant_analyze_pipeline,
+		device->quant_pack_q0_pipeline,
+		device->analyze_finalize_pipeline,
+		device->resolve_pipeline,
+		device->block_packing_pipeline,
 	};
 
 	for (auto *pipeline : required)
 		if (!pipeline)
 			return false;
+
+	if (device->quant_analyze_pipeline.threadExecutionWidth != 32)
+	{
+		device->log("wavelet_quant_analyze needs a SIMD width of 32, but the device reports %u.",
+		            unsigned(device->quant_analyze_pipeline.threadExecutionWidth));
+		return false;
+	}
+
+	if (device->quant_pack_q0_pipeline.threadExecutionWidth != 32)
+	{
+		device->log("quant_pack_q0 needs a SIMD width of 32, but the device reports %u.",
+		            unsigned(device->quant_pack_q0_pipeline.threadExecutionWidth));
+		return false;
+	}
 
 	if (device->resolve_pipeline.threadExecutionWidth != ResolveThreadgroupSize)
 	{
@@ -454,6 +588,25 @@ id<MTLBuffer> create_scratch_buffer(pyrowave_device device, size_t size, MTLReso
 	return buffer;
 }
 
+// The remaining stages all walk the same (level, component, band) space as the
+// decoder's dequant pass.
+template <typename Op>
+void for_each_band(const BlockLayout &layout, Op op)
+{
+	for (int level = 0; level < DecompositionLevels; level++)
+	{
+		for (int component = 0; component < NumComponents; component++)
+		{
+			// Ignore top-level CbCr when doing 420 subsampling.
+			if (level == 0 && component != 0 && layout.chroma == ChromaSubsampling::Chroma420)
+				continue;
+
+			for (int band = (level == DecompositionLevels - 1 ? 0 : 1); band < 4; band++)
+				op(level, component, band);
+		}
+	}
+}
+
 bool create_encode_buffers(pyrowave_encoder encoder)
 {
 	auto *device = encoder->device;
@@ -466,7 +619,7 @@ bool create_encode_buffers(pyrowave_encoder encoder)
 		const char *label;
 	} const scratch[] = {
 		{ &encoder->block_stat_buffer,
-		  size_t(layout.block_count_8x8) * sizeof(BlockStatsBlock), "pyrowave-block-stats" },
+		  size_t(layout.block_count_8x8) * sizeof(CompactBlockStats), "pyrowave-block-stats" },
 		{ &encoder->meta_buffer,
 		  size_t(layout.block_count_8x8) * sizeof(BlockMeta), "pyrowave-block-meta" },
 		// Worst case estimate, same as the Vulkan encoder's. The first two words are
@@ -491,21 +644,127 @@ bool create_encode_buffers(pyrowave_encoder encoder)
 	encoder->bitstream_meta = create_scratch_buffer(
 			device, size_t(layout.block_count_32x32) * sizeof(BitstreamPacket),
 			MTLResourceStorageModeShared, "pyrowave-bitstream-meta");
+	if (!encoder->bitstream_meta)
+		return false;
 
-	return encoder->bitstream_meta != nullptr;
+	encoder->summary_buffer = create_scratch_buffer(
+			device, sizeof(BitstreamSummary),
+			MTLResourceStorageModeShared, "pyrowave-summary");
+	if (!encoder->summary_buffer)
+		return false;
+
+	BandPackingDesc descs[48] = {};
+	LevelBandPackDesc q0_descs[48] = {};
+	uint32_t num_bands = 0;
+	uint32_t tg_cursor = 0;
+	for_each_band(layout, [&](int level, int component, int band) {
+		assert(num_bands < 48);
+		const uint32_t band_idx = num_bands++;
+		BandPackingDesc &desc = descs[band_idx];
+		const int res_x = layout.level_width(level);
+		const int res_y = layout.level_height(level);
+		desc.resolution_32x32_blocks[0] = (res_x + 31) / 32;
+		desc.resolution_32x32_blocks[1] = (res_y + 31) / 32;
+		desc.resolution_8x8_blocks[0] = (res_x + 7) / 8;
+		desc.resolution_8x8_blocks[1] = (res_y + 7) / 8;
+
+		const float quant_res = get_quant_resolution(level, component, band, device->precision);
+		desc.quant_resolution_code = encode_quant(1.0f / quant_res);
+
+		const auto &meta = layout.block_meta[component][level][band];
+		desc.block_offset_32x32 = meta.block_offset_32x32;
+		desc.block_stride_32x32 = meta.block_stride_32x32;
+		desc.block_offset_8x8 = meta.block_offset_8x8;
+		desc.block_stride_8x8 = meta.block_stride_8x8;
+
+		const uint32_t wg_x = uint32_t((desc.resolution_32x32_blocks[0] + 1) / 2);
+		const uint32_t wg_y = uint32_t((desc.resolution_32x32_blocks[1] + 1) / 2);
+		desc.wg_x = wg_x;
+		desc.tg_start = tg_cursor;
+		tg_cursor += wg_x * wg_y;
+		desc.tg_end = tg_cursor;
+
+		LevelBandPackDesc &q0 = q0_descs[band_idx];
+		q0.input_layer = uint32_t(component * NumFrequencyBandsPerLevel + band);
+		q0.quant_resolution_code = desc.quant_resolution_code;
+		q0.quant_resolution = 1.0f / decode_quant(uint8_t(desc.quant_resolution_code));
+		q0.block_offset_32x32 = meta.block_offset_32x32;
+		q0.block_stride_32x32 = meta.block_stride_32x32;
+
+		if (encoder->q0_level_band_count[level] == 0)
+			encoder->q0_level_band_offset[level] = band_idx;
+		encoder->q0_level_band_count[level]++;
+	});
+
+	encoder->num_packing_bands = num_bands;
+	encoder->total_packing_tgs = tg_cursor;
+	encoder->band_packing_buffer = create_scratch_buffer(
+			device, size_t(num_bands) * sizeof(BandPackingDesc),
+			MTLResourceStorageModeShared, "pyrowave-band-packing");
+	if (!encoder->band_packing_buffer)
+		return false;
+
+	memcpy(encoder->band_packing_buffer.contents, descs, size_t(num_bands) * sizeof(BandPackingDesc));
+
+	encoder->q0_band_desc_buffer = create_scratch_buffer(
+			device, size_t(num_bands) * sizeof(LevelBandPackDesc),
+			MTLResourceStorageModeShared, "pyrowave-q0-band-packing");
+	if (!encoder->q0_band_desc_buffer)
+		return false;
+
+	memcpy(encoder->q0_band_desc_buffer.contents, q0_descs, size_t(num_bands) * sizeof(LevelBandPackDesc));
+	return true;
 }
 
-// Sized per encode, since the rate control target can change per frame. Releasing the
-// old one mid-flight is safe: Metal keeps it alive while a command buffer references it.
-bool ensure_bitstream_buffer(pyrowave_encoder encoder, size_t size)
+// Acquires an unleased MTLBuffer ring slot sized for `required_payload_bytes` plus the
+// leading 256-byte header headroom. Allocate with 2x headroom to eliminate mid-stream
+// reallocations when rate control grows; falls back to an unpooled slot if all 4 slots are held.
+bool acquire_bitstream_slot(pyrowave_encoder encoder, size_t required_payload_bytes)
 {
-	if (encoder->bitstream && encoder->bitstream.length >= size)
-		return true;
+	if (required_payload_bytes > SIZE_MAX - BitstreamPayloadByteOffset)
+		return false;
 
+	const size_t min_bytes = BitstreamPayloadByteOffset + required_payload_bytes;
+	std::shared_ptr<BitstreamRingSlot> chosen;
 
-	encoder->bitstream = create_scratch_buffer(encoder->device, size,
-	                                           MTLResourceStorageModeShared, "pyrowave-bitstream");
-	return encoder->bitstream != nullptr;
+	for (size_t i = 0; i < BitstreamRingSize; i++)
+	{
+		const size_t idx = (encoder->bitstream_ring_cursor + i) % BitstreamRingSize;
+		auto &slot = encoder->bitstream_ring[idx];
+		if (!slot)
+		{
+			slot = std::make_shared<BitstreamRingSlot>();
+			chosen = slot;
+			encoder->bitstream_ring_cursor = (idx + 1) % BitstreamRingSize;
+			break;
+		}
+		if (slot->lease_count.load(std::memory_order_acquire) == 0 &&
+		    (!encoder->pending || slot != encoder->current_bitstream_slot))
+		{
+			chosen = slot;
+			encoder->bitstream_ring_cursor = (idx + 1) % BitstreamRingSize;
+			break;
+		}
+	}
+
+	if (!chosen)
+		chosen = std::make_shared<BitstreamRingSlot>();
+
+	if (!chosen->buffer || chosen->buffer.length < min_bytes)
+	{
+		size_t allocate = min_bytes <= (SIZE_MAX / 2) ? (min_bytes * 2) : min_bytes;
+		if (allocate < 64 * 1024 + BitstreamPayloadByteOffset)
+			allocate = 64 * 1024 + BitstreamPayloadByteOffset;
+
+		chosen->buffer = create_scratch_buffer(encoder->device, allocate,
+		                                       MTLResourceStorageModeShared, "pyrowave-bitstream");
+		if (!chosen->buffer)
+			return false;
+	}
+
+	encoder->current_bitstream_slot = chosen;
+	encoder->bitstream = chosen->buffer;
+	return true;
 }
 
 id<MTLTexture> create_input_texture(pyrowave_device device, MTLPixelFormat format,
@@ -639,9 +898,25 @@ void dispatch_clear_scratch(pyrowave_encoder encoder, id<MTLComputeCommandEncode
 	[enc setBuffer:encoder->payload_data offset:0 atIndex:0];
 	[enc setBuffer:encoder->bucket_buffer offset:0 atIndex:1];
 	[enc setBuffer:encoder->quant_buffer offset:0 atIndex:2];
-	[enc setBuffer:encoder->bitstream offset:0 atIndex:3];
-	[enc setBytes:&push length:sizeof(push) atIndex:4];
+	[enc setBuffer:encoder->summary_buffer offset:0 atIndex:3];
+	[enc setBuffer:encoder->bitstream offset:BitstreamPayloadByteOffset atIndex:4];
+	[enc setBytes:&push length:sizeof(push) atIndex:5];
 	[enc dispatchThreadgroups:MTLSizeMake(groups, 1, 1)
+	      threadsPerThreadgroup:MTLSizeMake(ClearScratchThreadgroupSize, 1, 1)];
+}
+
+void dispatch_clear_summary(pyrowave_encoder encoder, id<MTLComputeCommandEncoder> enc)
+{
+	const ClearScratchPush push{ 0u, 0u };
+
+	[enc setComputePipelineState:encoder->device->clear_scratch_pipeline];
+	[enc setBuffer:encoder->payload_data offset:0 atIndex:0];
+	[enc setBuffer:encoder->bucket_buffer offset:0 atIndex:1];
+	[enc setBuffer:encoder->quant_buffer offset:0 atIndex:2];
+	[enc setBuffer:encoder->summary_buffer offset:0 atIndex:3];
+	[enc setBuffer:encoder->bitstream offset:BitstreamPayloadByteOffset atIndex:4];
+	[enc setBytes:&push length:sizeof(push) atIndex:5];
+	[enc dispatchThreadgroups:MTLSizeMake(1, 1, 1)
 	      threadsPerThreadgroup:MTLSizeMake(ClearScratchThreadgroupSize, 1, 1)];
 }
 
@@ -651,6 +926,7 @@ void dispatch_dwt(pyrowave_encoder encoder, id<MTLComputeCommandEncoder> enc,
 	const auto &layout = encoder->layout;
 	auto &wavelet = encoder->wavelet;
 	const bool chroma_420 = layout.chroma == ChromaSubsampling::Chroma420;
+	const bool has_batched_dwt = encoder->device->dwt_batched_pipeline != nil;
 
 	[enc setSamplerState:encoder->device->mirror_repeat_sampler atIndex:0];
 
@@ -679,13 +955,32 @@ void dispatch_dwt(pyrowave_encoder encoder, id<MTLComputeCommandEncoder> enc,
 			level_push.aligned_resolution[1] = level_push.resolution[1];
 		}
 
-		// Under 420, chroma is half resolution and so enters the pyramid at level 1
-		// rather than level 0.
-		const int components = (output_level == 0 && chroma_420) ? 1 : NumComponents;
-
 		const bool fuse_cbcr = encoder->device->dwt_cbcr_pipeline != nil &&
 		                       textures.interleaved_chroma != nil &&
 		                       ((output_level == 0 && !chroma_420) || (output_level == 1 && chroma_420));
+
+		// Coalesce L1-L4 (L2-L4 for 4:2:0, L1-L4 for 4:4:4) across all 3 components into
+		// one grid.z = 3 dispatch when batched DWT is available (precision 1).
+		if (has_batched_dwt && (output_level >= 2 || (output_level == 1 && !chroma_420)))
+		{
+			DwtPush push = level_push;
+			push.inv_resolution[0] = 1.0f / float(push.resolution[0]);
+			push.inv_resolution[1] = 1.0f / float(push.resolution[1]);
+
+			[enc setComputePipelineState:encoder->device->dwt_batched_pipeline];
+			[enc setBytes:&push length:sizeof(push) atIndex:0];
+			[enc setTexture:wavelet.level_layer_views[output_level - 1] atIndex:0];
+			[enc setTexture:wavelet.level_layer_views[output_level] atIndex:1];
+			[enc dispatchThreadgroups:MTLSizeMake((push.aligned_resolution[0] + 31) / 32,
+			                                     (push.aligned_resolution[1] + 31) / 32,
+			                                     NumComponents)
+			      threadsPerThreadgroup:MTLSizeMake(DwtThreadgroupSize, 1, 1)];
+			continue;
+		}
+
+		// Under 420, chroma is half resolution and so enters the pyramid at level 1
+		// rather than level 0.
+		const int components = (output_level == 0 && chroma_420) ? 1 : NumComponents;
 
 		for (int component = 0; component < components; component++)
 		{
@@ -710,11 +1005,25 @@ void dispatch_dwt(pyrowave_encoder encoder, id<MTLComputeCommandEncoder> enc,
 				[enc setComputePipelineState:encoder->device->dwt_cbcr_pipeline];
 				[enc setBytes:&push length:sizeof(push) atIndex:0];
 				[enc setTexture:textures.interleaved_chroma atIndex:0];
-				[enc setTexture:wavelet.component_layer_views[1][output_level] atIndex:1];
-				[enc setTexture:wavelet.component_layer_views[2][output_level] atIndex:2];
+				[enc setTexture:wavelet.level_layer_views[output_level] atIndex:1];
 				[enc dispatchThreadgroups:MTLSizeMake((push.aligned_resolution[0] + 31) / 32,
 				                                     (push.aligned_resolution[1] + 31) / 32, 1)
 				      threadsPerThreadgroup:MTLSizeMake(DwtCbCrThreadgroupSize, 1, 1)];
+				continue;
+			}
+
+			if (output_level == 1 && chroma_420 && component == 0 && has_batched_dwt)
+			{
+				push.inv_resolution[0] = 1.0f / float(push.resolution[0]);
+				push.inv_resolution[1] = 1.0f / float(push.resolution[1]);
+
+				[enc setComputePipelineState:encoder->device->dwt_batched_pipeline];
+				[enc setBytes:&push length:sizeof(push) atIndex:0];
+				[enc setTexture:wavelet.level_layer_views[0] atIndex:0];
+				[enc setTexture:wavelet.level_layer_views[1] atIndex:1];
+				[enc dispatchThreadgroups:MTLSizeMake((push.aligned_resolution[0] + 31) / 32,
+				                                     (push.aligned_resolution[1] + 31) / 32, 1)
+				      threadsPerThreadgroup:MTLSizeMake(DwtThreadgroupSize, 1, 1)];
 				continue;
 			}
 
@@ -752,38 +1061,23 @@ void dispatch_dwt(pyrowave_encoder encoder, id<MTLComputeCommandEncoder> enc,
 	}
 }
 
-// The remaining stages all walk the same (level, component, band) space as the
-// decoder's dequant pass.
-template <typename Op>
-void for_each_band(const BlockLayout &layout, Op op)
-{
-	for (int level = 0; level < DecompositionLevels; level++)
-	{
-		for (int component = 0; component < NumComponents; component++)
-		{
-			// Ignore top-level CbCr when doing 420 subsampling.
-			if (level == 0 && component != 0 && layout.chroma == ChromaSubsampling::Chroma420)
-				continue;
-
-			for (int band = (level == DecompositionLevels - 1 ? 0 : 1); band < 4; band++)
-				op(level, component, band);
-		}
-	}
-}
-
-void dispatch_quant(pyrowave_encoder encoder, id<MTLComputeCommandEncoder> enc)
+void dispatch_quant_analyze(pyrowave_encoder encoder, id<MTLComputeCommandEncoder> enc)
 {
 	const auto &layout = encoder->layout;
 	const int precision = encoder->device->precision;
+	const int per_subdivision = compute_block_count_per_subdivision(layout.block_count_32x32);
+	const uint32_t num_blocks_aligned = uint32_t(per_subdivision * BlockSpaceSubdivision);
+	const uint32_t block_index_shamt = floor_log2(uint32_t(per_subdivision));
 
-	[enc setComputePipelineState:encoder->device->quant_pipeline];
+	[enc setComputePipelineState:encoder->device->quant_analyze_pipeline];
 	[enc setBuffer:encoder->meta_buffer offset:0 atIndex:1];
 	[enc setBuffer:encoder->block_stat_buffer offset:0 atIndex:2];
 	[enc setBuffer:encoder->payload_data offset:0 atIndex:3];
+	[enc setBuffer:encoder->bucket_buffer offset:0 atIndex:4];
 	[enc setSamplerState:encoder->device->border_sampler atIndex:0];
 
 	for_each_band(layout, [&](int level, int component, int band) {
-		QuantPush push = {};
+		QuantAnalyzePush push = {};
 		push.resolution[0] = layout.level_width(level);
 		push.resolution[1] = layout.level_height(level);
 		push.resolution_8x8_blocks[0] = (push.resolution[0] + 7) / 8;
@@ -801,8 +1095,14 @@ void dispatch_quant(pyrowave_encoder encoder, id<MTLComputeCommandEncoder> enc)
 				get_quant_rdo_distortion_scale(level, component, band, precision, layout.chroma) *
 				(1.0f / 256.0f);
 
-		push.block_offset = layout.block_meta[component][level][band].block_offset_8x8;
-		push.block_stride = layout.block_meta[component][level][band].block_stride_8x8;
+		const auto &meta = layout.block_meta[component][level][band];
+		push.block_offset_8x8 = meta.block_offset_8x8;
+		push.block_stride_8x8 = meta.block_stride_8x8;
+		push.block_offset_32x32 = meta.block_offset_32x32;
+		push.block_stride_32x32 = meta.block_stride_32x32;
+		push.num_blocks_aligned = num_blocks_aligned;
+		push.block_index_shamt = block_index_shamt;
+		push.frame_gen = encoder->rdo_frame_gen;
 
 		[enc setTexture:encoder->wavelet.component_layer_views[component][level] atIndex:0];
 		[enc setBytes:&push length:sizeof(push) atIndex:0];
@@ -812,40 +1112,8 @@ void dispatch_quant(pyrowave_encoder encoder, id<MTLComputeCommandEncoder> enc)
 	});
 }
 
-void dispatch_analyze_rdo(pyrowave_encoder encoder, id<MTLComputeCommandEncoder> enc)
+void dispatch_analyze_finalize(pyrowave_encoder encoder, id<MTLComputeCommandEncoder> enc)
 {
-	const auto &layout = encoder->layout;
-	const int per_subdivision = compute_block_count_per_subdivision(layout.block_count_32x32);
-
-	[enc setComputePipelineState:encoder->device->analyze_pipeline];
-	[enc setBuffer:encoder->bucket_buffer offset:0 atIndex:0];
-	[enc setBuffer:encoder->block_stat_buffer offset:0 atIndex:2];
-
-	for_each_band(layout, [&](int level, int component, int band) {
-		AnalyzePush push = {};
-		push.resolution[0] = layout.level_width(level);
-		push.resolution[1] = layout.level_height(level);
-		push.resolution_8x8_blocks[0] = (push.resolution[0] + 7) / 8;
-		push.resolution_8x8_blocks[1] = (push.resolution[1] + 7) / 8;
-
-		const auto &meta = layout.block_meta[component][level][band];
-		push.block_offset_8x8 = meta.block_offset_8x8;
-		push.block_stride_8x8 = meta.block_stride_8x8;
-		push.block_offset_32x32 = meta.block_offset_32x32;
-		push.block_stride_32x32 = meta.block_stride_32x32;
-		push.total_wg_count = uint32_t(layout.block_count_32x32);
-		push.num_blocks_aligned = uint32_t(per_subdivision * BlockSpaceSubdivision);
-		push.block_index_shamt = floor_log2(uint32_t(per_subdivision));
-		push.frame_gen = encoder->rdo_frame_gen;
-
-		[enc setBytes:&push length:sizeof(push) atIndex:1];
-		[enc dispatchThreadgroups:MTLSizeMake((push.resolution[0] + 31) / 32,
-		                                     (push.resolution[1] + 31) / 32, 1)
-		      threadsPerThreadgroup:MTLSizeMake(AnalyzeThreadgroupSize, 1, 1)];
-	});
-
-	// The finalize pass prefix sums the buckets the dispatches above filled.
-	stage_barrier(enc, MTLBarrierScopeBuffers);
 	[enc setComputePipelineState:encoder->device->analyze_finalize_pipeline];
 	[enc setBuffer:encoder->bucket_buffer offset:0 atIndex:0];
 	[enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(AnalyzeFinalizeThreadgroupSize, 1, 1)];
@@ -875,45 +1143,136 @@ void dispatch_resolve_rdo(pyrowave_encoder encoder, id<MTLComputeCommandEncoder>
 
 void dispatch_block_packing(pyrowave_encoder encoder, id<MTLComputeCommandEncoder> enc)
 {
-	const auto &layout = encoder->layout;
-	const int precision = encoder->device->precision;
+	const BlockPackingPush push{ encoder->sequence_count, encoder->num_packing_bands };
 
-	// SPIRV-Cross renumbered these; the GLSL binding order is 1, 6, 4, 0, 5, 3.
 	[enc setComputePipelineState:encoder->device->block_packing_pipeline];
 	[enc setBuffer:encoder->payload_data offset:0 atIndex:0];
-	[enc setBuffer:encoder->bitstream offset:0 atIndex:1];
+	[enc setBuffer:encoder->bitstream offset:BitstreamPayloadByteOffset atIndex:1];
+	[enc setBytes:&push length:sizeof(push) atIndex:2];
 	[enc setBuffer:encoder->quant_buffer offset:0 atIndex:3];
 	[enc setBuffer:encoder->meta_buffer offset:0 atIndex:4];
 	[enc setBuffer:encoder->block_stat_buffer offset:0 atIndex:5];
 	[enc setBuffer:encoder->bitstream_meta offset:0 atIndex:6];
+	[enc setBuffer:encoder->band_packing_buffer offset:0 atIndex:7];
+	[enc setBuffer:encoder->summary_buffer offset:0 atIndex:8];
+	[enc dispatchThreadgroups:MTLSizeMake(encoder->total_packing_tgs, 1, 1)
+	      threadsPerThreadgroup:MTLSizeMake(BlockPackingThreadgroupSize, 1, 1)];
+}
 
-	for_each_band(layout, [&](int level, int component, int band) {
-		BlockPackingPush push = {};
-		push.resolution[0] = layout.level_width(level);
-		push.resolution[1] = layout.level_height(level);
-		push.resolution_32x32_blocks[0] = (push.resolution[0] + 31) / 32;
-		push.resolution_32x32_blocks[1] = (push.resolution[1] + 31) / 32;
-		push.resolution_8x8_blocks[0] = (push.resolution[0] + 7) / 8;
-		push.resolution_8x8_blocks[1] = (push.resolution[1] + 7) / 8;
+void dispatch_quant_pack_q0(pyrowave_encoder encoder, id<MTLComputeCommandEncoder> enc,
+                            uint32_t max_bitstream_words)
+{
+	const auto &layout = encoder->layout;
 
-		// The code itself here, not the reciprocal the quantizer scales by.
-		const float quant_res = get_quant_resolution(level, component, band, precision);
-		push.quant_resolution_code = encode_quant(1.0f / quant_res);
+	[enc setComputePipelineState:encoder->device->quant_pack_q0_pipeline];
+	[enc setBuffer:encoder->bitstream offset:BitstreamPayloadByteOffset atIndex:1];
+	[enc setBuffer:encoder->bitstream_meta offset:0 atIndex:2];
+	[enc setBuffer:encoder->q0_band_desc_buffer offset:0 atIndex:3];
+	[enc setBuffer:encoder->summary_buffer offset:0 atIndex:4];
+	[enc setSamplerState:encoder->device->border_sampler atIndex:0];
+
+	for (int level = 0; level < DecompositionLevels; level++)
+	{
+		const uint32_t band_count = encoder->q0_level_band_count[level];
+		if (band_count == 0)
+			continue;
+
+		const int w = layout.level_width(level);
+		const int h = layout.level_height(level);
+		QuantPackQ0Push push = {};
+		push.resolution_8x8_blocks[0] = (w + 7) / 8;
+		push.resolution_8x8_blocks[1] = (h + 7) / 8;
+		push.inv_resolution[0] = 1.0f / float(w);
+		push.inv_resolution[1] = 1.0f / float(h);
+		push.band_desc_offset = encoder->q0_level_band_offset[level];
 		push.sequence_code = encoder->sequence_count;
+		push.max_bitstream_words = max_bitstream_words;
 
-		const auto &meta = layout.block_meta[component][level][band];
-		push.block_offset_32x32 = meta.block_offset_32x32;
-		push.block_stride_32x32 = meta.block_stride_32x32;
-		push.block_offset_8x8 = meta.block_offset_8x8;
-		push.block_stride_8x8 = meta.block_stride_8x8;
+		[enc setTexture:encoder->wavelet.level_layer_views[level] atIndex:0];
+		[enc setBytes:&push length:sizeof(push) atIndex:0];
+		[enc dispatchThreadgroups:MTLSizeMake(uint32_t((w + 31) / 32),
+		                                     uint32_t((h + 31) / 32),
+		                                     band_count)
+		      threadsPerThreadgroup:MTLSizeMake(QuantPackQ0ThreadgroupSize, 1, 1)];
+	}
+}
 
-		[enc setBytes:&push length:sizeof(push) atIndex:2];
-		// Note the /2: unlike the other stages a threadgroup covers 2x2 of the
-		// 32x32 blocks, one per 16 lanes.
-		[enc dispatchThreadgroups:MTLSizeMake((push.resolution_32x32_blocks[0] + 1) / 2,
-		                                     (push.resolution_32x32_blocks[1] + 1) / 2, 1)
-		      threadsPerThreadgroup:MTLSizeMake(BlockPackingThreadgroupSize, 1, 1)];
-	});
+void dispatch_rdo_tail(pyrowave_encoder encoder, id<MTLComputeCommandEncoder> enc, size_t target_size)
+{
+	// Quant+analyze samples the DWT pyramid, reads payload_data counter, and fills buckets.
+	stage_barrier(enc, MTLBarrierScopeTextures | MTLBarrierScopeBuffers);
+	dispatch_quant_analyze(encoder, enc);
+	// Finalize prefix-sums the buckets filled by quant_analyze.
+	stage_barrier(enc, MTLBarrierScopeBuffers);
+	dispatch_analyze_finalize(encoder, enc);
+	stage_barrier(enc, MTLBarrierScopeBuffers);
+	dispatch_resolve_rdo(encoder, enc, target_size);
+	// Packing needs the quant decisions resolve just made.
+	stage_barrier(enc, MTLBarrierScopeBuffers);
+	dispatch_block_packing(encoder, enc);
+}
+
+bool prepare_rdo_pass(pyrowave_encoder encoder, id<MTLCommandBuffer> cmd,
+                      PyroWave::TimestampBatch *batch)
+{
+	encoder->rdo_frame_gen = (encoder->rdo_frame_gen + 1u) & 0x0FFFFFFFu;
+	if (encoder->rdo_frame_gen == 0u)
+	{
+		encoder->rdo_frame_gen = 1u;
+		encoder->rdo_buckets_need_full_clear = true;
+	}
+
+	if (encoder->rdo_buckets_need_full_clear)
+	{
+		auto blit = begin_blit_pass(cmd, batch, "encode clear");
+		if (!blit)
+			return false;
+		[blit fillBuffer:encoder->bucket_buffer range:NSMakeRange(0, encoder->bucket_buffer.length) value:0];
+		[blit endEncoding];
+		encoder->rdo_buckets_need_full_clear = false;
+	}
+
+	return true;
+}
+
+bool should_try_q0_fast_path(pyrowave_encoder encoder, size_t target_size, uint32_t target_payload_words)
+{
+	if (target_payload_words == 0)
+		return false;
+
+	switch (requested_q0_mode())
+	{
+	case Q0FastPathMode::Disabled:
+		return false;
+	case Q0FastPathMode::Always:
+		return true;
+	case Q0FastPathMode::Auto:
+		break;
+	}
+
+	const auto &layout = encoder->layout;
+	const bool chroma_444 = layout.chroma == ChromaSubsampling::Chroma444;
+	const size_t luma_pixels = size_t(layout.width) * size_t(layout.height);
+	const size_t nominal_samples = chroma_444 ? (luma_pixels * 3u) : ((luma_pixels * 3u) / 2u);
+
+	if (encoder->q0_last_target_size > 0 &&
+	    target_size > encoder->q0_last_target_size + (encoder->q0_last_target_size / 7u))
+	{
+		encoder->q0_skip_remaining = 0;
+		encoder->q0_overflow_streak = 0;
+	}
+	encoder->q0_last_target_size = target_size;
+
+	if (target_size < nominal_samples / 16u)
+		return false;
+
+	if (encoder->q0_skip_remaining > 0)
+	{
+		encoder->q0_skip_remaining--;
+		return false;
+	}
+
+	return true;
 }
 
 pyrowave_result encode_frame(pyrowave_encoder encoder, const InputTextures &textures,
@@ -927,60 +1286,52 @@ pyrowave_result encode_frame(pyrowave_encoder encoder, const InputTextures &text
 
 	// Same slack the Vulkan encoder leaves for the packer to overshoot into.
 	const size_t meta_size = size_t(encoder->layout.block_count_32x32) * sizeof(BitstreamPacket);
-	if (!ensure_bitstream_buffer(encoder, target_size + meta_size))
+	if (!acquire_bitstream_slot(encoder, target_size + meta_size))
 		return PYROWAVE_ERROR_OUT_OF_DEVICE_MEMORY;
 
 	encoder->sequence_count = (encoder->sequence_count + 1) & SequenceCountMask;
 
+	const size_t target_payload_bytes = (target_size >= sizeof(BitstreamSequenceHeader))
+			? ((target_size - sizeof(BitstreamSequenceHeader)) & ~size_t(3))
+			: 0;
+	const uint32_t target_payload_words = uint32_t(target_payload_bytes / sizeof(uint32_t));
+	const bool try_q0 = should_try_q0_fast_path(encoder, target_size, target_payload_words);
+
 	id<MTLCommandBuffer> cmd = [encoder->queue commandBuffer];
 	if (!cmd)
 		return PYROWAVE_ERROR_GENERIC;
-	cmd.label = @("pyrowave encode");
-
-	encoder->rdo_frame_gen = (encoder->rdo_frame_gen + 1u) & 0x0FFFFFFFu;
-	if (encoder->rdo_frame_gen == 0u)
-	{
-		encoder->rdo_frame_gen = 1u;
-		encoder->rdo_buckets_need_full_clear = true;
-	}
+	cmd.label = try_q0 ? @("pyrowave encode q0") : @("pyrowave encode");
 
 	// Per pass timestamps, null unless collection is on.
 	auto batch = encoder->device->timestamps->begin_batch();
 
-	if (encoder->rdo_buckets_need_full_clear)
-	{
-		auto blit = begin_blit_pass(cmd, batch.get(), "encode clear");
-		if (!blit)
-			return PYROWAVE_ERROR_GENERIC;
-		[blit fillBuffer:encoder->bucket_buffer range:NSMakeRange(0, encoder->bucket_buffer.length) value:0];
-		[blit endEncoding];
-		encoder->rdo_buckets_need_full_clear = false;
-	}
+	if (!try_q0 && !prepare_rdo_pass(encoder, cmd, batch.get()))
+		return PYROWAVE_ERROR_GENERIC;
 
-	// One concurrent encoder for the whole pipeline, with explicit barriers exactly where
-	// the Vulkan encoder has them. Everything between two barriers is independent -- each
-	// dispatch owns a distinct (component, level, band) region -- and a serial encoder
-	// would barrier between all ~170.
+	// One concurrent encoder for the whole pipeline, with explicit barriers where data
+	// dependencies require them.
 	id<MTLComputeCommandEncoder> enc = begin_compute_pass(
 			cmd, bench_serial_dispatch() ? MTLDispatchTypeSerial : MTLDispatchTypeConcurrent,
 			batch.get(), "encode compute");
 	if (!enc)
 		return PYROWAVE_ERROR_GENERIC;
-	enc.label = @("pyrowave encode");
+	enc.label = try_q0 ? @("pyrowave encode q0") : @("pyrowave encode");
 
-	dispatch_clear_scratch(encoder, enc);
-	dispatch_dwt(encoder, enc, textures);
-	// The quantizer samples the coefficients the DWT just wrote, and payload_data counter must be zeroed.
-	stage_barrier(enc, MTLBarrierScopeTextures | MTLBarrierScopeBuffers);
-	dispatch_quant(encoder, enc);
-	// Rate control analysis reads the per block statistics and payload sizes.
-	stage_barrier(enc, MTLBarrierScopeBuffers);
-	dispatch_analyze_rdo(encoder, enc);
-	stage_barrier(enc, MTLBarrierScopeBuffers);
-	dispatch_resolve_rdo(encoder, enc, target_size);
-	// Packing needs the quant decisions resolve just made.
-	stage_barrier(enc, MTLBarrierScopeBuffers);
-	dispatch_block_packing(encoder, enc);
+	if (try_q0)
+	{
+		const size_t cap_words = bitstream_payload_capacity(encoder->bitstream) / sizeof(uint32_t);
+		const uint32_t max_q0_words = uint32_t(std::min<size_t>(cap_words, target_payload_words));
+		dispatch_clear_summary(encoder, enc);
+		dispatch_dwt(encoder, enc, textures);
+		stage_barrier(enc, MTLBarrierScopeTextures | MTLBarrierScopeBuffers);
+		dispatch_quant_pack_q0(encoder, enc, max_q0_words);
+	}
+	else
+	{
+		dispatch_clear_scratch(encoder, enc);
+		dispatch_dwt(encoder, enc, textures);
+		dispatch_rdo_tail(encoder, enc, target_size);
+	}
 
 	[enc endEncoding];
 
@@ -1004,11 +1355,15 @@ pyrowave_result encode_frame(pyrowave_encoder encoder, const InputTextures &text
 
 	encoder->pending = cmd;
 	encoder->have_result = true;
+	encoder->pending_used_q0_fast_path = try_q0;
+	encoder->pending_target_size = target_size;
+	encoder->pending_target_payload_words = target_payload_words;
 
 	return PYROWAVE_SUCCESS;
 }
 
-// Blocks until the last encode has landed, so the result buffers can be read.
+// Blocks until the last encode has landed, and transparently runs RDO fallback
+// (reusing the already-computed wavelet pyramid) if q=0 fast path overflowed budget.
 pyrowave_result wait_for_result(pyrowave_encoder encoder)
 {
 	if (!encoder->have_result)
@@ -1017,29 +1372,125 @@ pyrowave_result wait_for_result(pyrowave_encoder encoder)
 		return PYROWAVE_ERROR_GENERIC;
 	}
 
-	if (encoder->pending)
-	{
-		[encoder->pending waitUntilCompleted];
+	if (!encoder->pending)
+		return PYROWAVE_SUCCESS;
+
+	id<MTLCommandBuffer> pending = encoder->pending;
+	const bool check_q0 = encoder->pending_used_q0_fast_path;
+	encoder->pending_used_q0_fast_path = false;
+
+	[pending waitUntilCompleted];
 
 #ifdef PYROWAVE_METAL_BENCH_HOOKS
-		encoder->bench_last_gpu_ms =
-				(encoder->pending.GPUEndTime - encoder->pending.GPUStartTime) * 1000.0;
+	encoder->bench_last_gpu_ms =
+			(pending.GPUEndTime - pending.GPUStartTime) * 1000.0;
 #endif
 
-		if (encoder->pending.status == MTLCommandBufferStatusError)
-		{
-			auto *error = encoder->pending.error;
-			encoder->device->log("Encode command buffer failed: %s",
-			                     error && error.localizedDescription ?
-			                     error.localizedDescription.UTF8String : "unknown error");
-			encoder->have_result = false;
-			return PYROWAVE_ERROR_GENERIC;
-		}
-
+	if (pending.status == MTLCommandBufferStatusError)
+	{
+		auto *error = pending.error;
+		encoder->device->log("Encode command buffer failed: %s",
+		                     error && error.localizedDescription ?
+		                     error.localizedDescription.UTF8String : "unknown error");
 		encoder->pending = nullptr;
+		encoder->have_result = false;
+		return PYROWAVE_ERROR_GENERIC;
+	}
+
+	encoder->pending = nullptr;
+
+	if (!check_q0)
+		return PYROWAVE_SUCCESS;
+
+	const auto *summary = static_cast<const BitstreamSummary *>(encoder->summary_buffer.contents);
+	const size_t total_words = summary->total_words;
+	const size_t num_nz = summary->num_non_zero_blocks;
+	const size_t cap_words = bitstream_payload_capacity(encoder->bitstream) / sizeof(uint32_t);
+	if (total_words <= encoder->pending_target_payload_words &&
+	    num_nz <= size_t(encoder->layout.block_count_32x32) &&
+	    total_words <= cap_words)
+	{
+		encoder->q0_overflow_streak = 0;
+		encoder->q0_skip_remaining = 0;
+		return PYROWAVE_SUCCESS;
+	}
+
+	encoder->q0_overflow_streak = std::min(encoder->q0_overflow_streak + 1u, 8u);
+	encoder->q0_skip_remaining = std::min(30u, 4u << std::min(encoder->q0_overflow_streak - 1u, 3u));
+
+	id<MTLCommandBuffer> rdo_cmd = [encoder->queue commandBuffer];
+	if (!rdo_cmd)
+	{
+		encoder->have_result = false;
+		return PYROWAVE_ERROR_GENERIC;
+	}
+	rdo_cmd.label = @("pyrowave encode rdo fallback");
+
+	auto batch = encoder->device->timestamps->begin_batch();
+	if (!prepare_rdo_pass(encoder, rdo_cmd, batch.get()))
+	{
+		encoder->have_result = false;
+		return PYROWAVE_ERROR_GENERIC;
+	}
+
+	id<MTLComputeCommandEncoder> enc = begin_compute_pass(
+			rdo_cmd, bench_serial_dispatch() ? MTLDispatchTypeSerial : MTLDispatchTypeConcurrent,
+			batch.get(), "encode rdo fallback");
+	if (!enc)
+	{
+		encoder->have_result = false;
+		return PYROWAVE_ERROR_GENERIC;
+	}
+	enc.label = @("pyrowave encode rdo fallback");
+
+	dispatch_clear_scratch(encoder, enc);
+	dispatch_rdo_tail(encoder, enc, encoder->pending_target_size);
+	[enc endEncoding];
+
+	if (batch)
+		batch->submit(rdo_cmd);
+	if (encoder->device->timestamps->collecting())
+	{
+		auto timestamps = encoder->device->timestamps;
+		[rdo_cmd addCompletedHandler:^(id<MTLCommandBuffer> completed) {
+			const double seconds = completed.GPUEndTime - completed.GPUStartTime;
+			if (seconds > 0.0)
+				timestamps->accumulate("encode fallback command buffer", seconds);
+		}];
+	}
+
+	[rdo_cmd commit];
+	[rdo_cmd waitUntilCompleted];
+
+#ifdef PYROWAVE_METAL_BENCH_HOOKS
+	encoder->bench_last_gpu_ms += (rdo_cmd.GPUEndTime - rdo_cmd.GPUStartTime) * 1000.0;
+#endif
+
+	if (rdo_cmd.status == MTLCommandBufferStatusError)
+	{
+		auto *error = rdo_cmd.error;
+		encoder->device->log("Encode RDO fallback command buffer failed: %s",
+		                     error && error.localizedDescription ?
+		                     error.localizedDescription.UTF8String : "unknown error");
+		encoder->have_result = false;
+		return PYROWAVE_ERROR_GENERIC;
 	}
 
 	return PYROWAVE_SUCCESS;
+}
+
+BitstreamSequenceHeader make_sequence_header(pyrowave_encoder encoder, size_t num_non_zero_blocks)
+{
+	BitstreamSequenceHeader header = {};
+	header.width_minus_1 = uint32_t(encoder->layout.width - 1);
+	header.height_minus_1 = uint32_t(encoder->layout.height - 1);
+	header.sequence = encoder->sequence_count & SequenceCountMask;
+	header.extended = 1;
+	header.total_blocks = uint32_t(num_non_zero_blocks);
+	header.code = BITSTREAM_EXTENDED_CODE_START_OF_FRAME;
+	header.chroma_resolution = encoder->layout.chroma == ChromaSubsampling::Chroma444 ?
+	                           CHROMA_RESOLUTION_444 : CHROMA_RESOLUTION_420;
+	return header;
 }
 
 // Validates the caller's CPU buffer and copies it into the input textures.
@@ -1446,10 +1897,17 @@ pyrowave_result pyrowave_encoder_packetize_with_padding(pyrowave_encoder encoder
 		return result;
 
 	static_assert(sizeof(pyrowave_packet) == sizeof(Packet), "pyrowave_packet layout mismatch.");
+	const uint8_t *bs_payload = static_cast<const uint8_t *>(encoder->bitstream.contents) + BitstreamPayloadByteOffset;
 	*out_packets = packetize(encoder->layout, reinterpret_cast<Packet *>(packets), packet_boundary,
 	                         bitstream, size,
-	                         encoder->bitstream_meta.contents, encoder->bitstream.contents,
+	                         encoder->bitstream_meta.contents, bs_payload,
 	                         padding_size);
+	if (*out_packets > 0)
+	{
+		auto *seq_hdr = static_cast<BitstreamSequenceHeader *>(bitstream);
+		if (seq_hdr->total_blocks == 0)
+			seq_hdr->sequence = encoder->sequence_count & SequenceCountMask;
+	}
 	return PYROWAVE_SUCCESS;
 }
 
@@ -1476,8 +1934,8 @@ pyrowave_result pyrowave_encoder_get_mapped_raw_bitstream(pyrowave_encoder encod
 		return result;
 
 	// Both are MTLStorageModeShared, so this is just the existing CPU pointer.
-	*mapped_bitstream = encoder->bitstream.contents;
-	*mapped_bitstream_size = encoder->bitstream.length;
+	*mapped_bitstream = static_cast<const uint8_t *>(encoder->bitstream.contents) + BitstreamPayloadByteOffset;
+	*mapped_bitstream_size = bitstream_payload_capacity(encoder->bitstream);
 	*mapped_metadata = encoder->bitstream_meta.contents;
 	*mapped_metadata_size = encoder->bitstream_meta.length;
 	return PYROWAVE_SUCCESS;
@@ -1495,38 +1953,65 @@ pyrowave_result pyrowave_encoder_get_unordered_record_frame_view(pyrowave_encode
 	if (result != PYROWAVE_SUCCESS)
 		return result;
 
-	const auto *meta = static_cast<const BitstreamPacket *>(encoder->bitstream_meta.contents);
-	size_t num_non_zero_blocks = 0;
-	size_t total_words = 0;
-	size_t max_end_words = 0;
-	for (int i = 0; i < encoder->layout.block_count_32x32; i++)
-	{
-		const size_t nw = meta[i].num_words;
-		if (nw != 0)
-		{
-			num_non_zero_blocks++;
-			total_words += nw;
-			max_end_words = std::max(max_end_words, size_t(meta[i].offset_u32) + nw);
-		}
-	}
-
+	const auto *summary = static_cast<const BitstreamSummary *>(encoder->summary_buffer.contents);
+	const size_t total_words = summary->total_words;
+	const size_t num_non_zero_blocks = summary->num_non_zero_blocks;
 	const size_t payload_bytes = total_words * sizeof(uint32_t);
-	if (max_end_words != total_words || payload_bytes > encoder->bitstream.length)
+	if (num_non_zero_blocks > size_t(encoder->layout.block_count_32x32) ||
+	    payload_bytes > bitstream_payload_capacity(encoder->bitstream))
 		return PYROWAVE_ERROR_GENERIC;
 
-	BitstreamSequenceHeader header = {};
-	header.width_minus_1 = uint32_t(encoder->layout.width - 1);
-	header.height_minus_1 = uint32_t(encoder->layout.height - 1);
-	header.sequence = encoder->sequence_count & SequenceCountMask;
-	header.extended = 1;
-	header.total_blocks = uint32_t(num_non_zero_blocks);
-	header.code = BITSTREAM_EXTENDED_CODE_START_OF_FRAME;
-	header.chroma_resolution = encoder->layout.chroma == ChromaSubsampling::Chroma444 ?
-	                           CHROMA_RESOLUTION_444 : CHROMA_RESOLUTION_420;
-
+	const BitstreamSequenceHeader header = make_sequence_header(encoder, num_non_zero_blocks);
 	memcpy(sequence_header_out, &header, sizeof(header));
-	*payload_out = encoder->bitstream.contents;
+	*payload_out = static_cast<const uint8_t *>(encoder->bitstream.contents) + BitstreamPayloadByteOffset;
 	*payload_size_out = payload_bytes;
+	return PYROWAVE_SUCCESS;
+}
+
+pyrowave_result pyrowave_encoder_acquire_unordered_record_frame(pyrowave_encoder encoder,
+                                                                const void **frame_data_out,
+                                                                size_t *frame_size_out,
+                                                                void **owner_out,
+                                                                pyrowave_buffer_release_cb *release_cb_out)
+{
+	if (!encoder || !frame_data_out || !frame_size_out || !owner_out || !release_cb_out)
+		return PYROWAVE_ERROR_INVALID_ARGUMENT;
+
+	*frame_data_out = nullptr;
+	*frame_size_out = 0;
+	*owner_out = nullptr;
+	*release_cb_out = nullptr;
+
+	auto result = wait_for_result(encoder);
+	if (result != PYROWAVE_SUCCESS)
+		return result;
+
+	const auto *summary = static_cast<const BitstreamSummary *>(encoder->summary_buffer.contents);
+	const size_t total_words = summary->total_words;
+	const size_t num_non_zero_blocks = summary->num_non_zero_blocks;
+	const size_t payload_bytes = total_words * sizeof(uint32_t);
+	if (num_non_zero_blocks > size_t(encoder->layout.block_count_32x32) ||
+	    payload_bytes > bitstream_payload_capacity(encoder->bitstream) ||
+	    !encoder->current_bitstream_slot ||
+	    encoder->current_bitstream_slot->buffer != encoder->bitstream)
+		return PYROWAVE_ERROR_GENERIC;
+
+	const BitstreamSequenceHeader header = make_sequence_header(encoder, num_non_zero_blocks);
+	uint8_t *base = static_cast<uint8_t *>(encoder->current_bitstream_slot->buffer.contents);
+	memcpy(base + BitstreamSeqHeaderByteOffset, &header, sizeof(header));
+
+	encoder->current_bitstream_slot->lease_count.fetch_add(1, std::memory_order_relaxed);
+	auto *lease = new (std::nothrow) BitstreamLease{ encoder->current_bitstream_slot };
+	if (!lease)
+	{
+		encoder->current_bitstream_slot->lease_count.fetch_sub(1, std::memory_order_relaxed);
+		return PYROWAVE_ERROR_OUT_OF_HOST_MEMORY;
+	}
+
+	*frame_data_out = base + BitstreamSeqHeaderByteOffset;
+	*frame_size_out = sizeof(BitstreamSequenceHeader) + payload_bytes;
+	*owner_out = lease;
+	*release_cb_out = &release_bitstream_lease;
 	return PYROWAVE_SUCCESS;
 }
 

@@ -1979,6 +1979,12 @@ void store_shared(uint y, uint x, float2 v, threadgroup spvUnsafeArray<spvUnsafe
 }
 
 static inline __attribute__((always_inline))
+void store_shared(uint y, uint x, half2 v, threadgroup spvUnsafeArray<spvUnsafeArray<half2, 41>, 20>& shared_block)
+{
+    shared_block[y][x] = v;
+}
+
+static inline __attribute__((always_inline))
 float2 load_shared(uint y, uint x, threadgroup spvUnsafeArray<spvUnsafeArray<half2, 41>, 20>& shared_block)
 {
     return float2(shared_block[y][x]);
@@ -2048,195 +2054,19 @@ void load_image_with_apron(threadgroup spvUnsafeArray<spvUnsafeArray<half2, 41>,
 }
 
 static inline __attribute__((always_inline))
-void forward_transform8x2(threadgroup spvUnsafeArray<spvUnsafeArray<half2, 41>, 20>& shared_block, uint local_index)
+void load_image_with_apron_array(threadgroup spvUnsafeArray<spvUnsafeArray<half2, 41>, 20>& shared_block, constant Registers& _108, uint2 wg_xy, uint slice, uint local_index, texture2d_array<half> uTexture, sampler uTextureSmplr)
 {
-    int2 local_coord = int2(int(8u * (local_index & 3u)), int(local_index >> 2u));
-    spvUnsafeArray<float2, 16> values;
-    for (int i = 0; i < 16; i++)
-    {
-        values[i] = load_shared(uint(local_coord.y), uint(local_coord.x + i), shared_block);
-    }
-    for (int i_1 = 1; i_1 < 15; i_1 += 2)
-    {
-        values[i_1] += ((values[i_1 - 1] + values[i_1 + 1]) * (-1.58613431453704833984375));
-    }
-    for (int i_2 = 2; i_2 < 14; i_2 += 2)
-    {
-        values[i_2] += ((values[i_2 - 1] + values[i_2 + 1]) * (-0.052980117499828338623046875));
-    }
-    for (int i_3 = 3; i_3 < 13; i_3 += 2)
-    {
-        values[i_3] += ((values[i_3 - 1] + values[i_3 + 1]) * 0.88291108608245849609375);
-    }
-    for (int i_4 = 4; i_4 < 12; i_4 += 2)
-    {
-        values[i_4] += ((values[i_4 - 1] + values[i_4 + 1]) * 0.4435068666934967041015625);
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (int i_5 = 2; i_5 < 6; i_5++)
-    {
-        float2 a = values[(2 * i_5) + 0] * 0.812893092632293701171875;
-        float2 b = values[(2 * i_5) + 1] * 1.23017406463623046875;
-        int y_coord = (local_coord.x >> 1) + (i_5 - 2);
-        store_shared(uint(y_coord), uint((2 * local_coord.y) + 0), float2(a.x, b.x), shared_block);
-        store_shared(uint(y_coord), uint((2 * local_coord.y) + 1), float2(a.y, b.y), shared_block);
-    }
-}
-
-static inline __attribute__((always_inline))
-void forward_transform2x2(threadgroup spvUnsafeArray<spvUnsafeArray<half2, 41>, 20>& shared_block, uint local_index)
-{
-    int2 local_coord = int2(int(2u * (local_index & 15u)), int(16u + (local_index >> 4u)));
-    spvUnsafeArray<float2, 9> values;
-    for (int i = 0; i < 9; i++)
-    {
-        values[i] = load_shared(uint(local_coord.y), uint(local_coord.x + i), shared_block);
-    }
-    for (int i_1 = 1; i_1 < 9; i_1 += 2)
-    {
-        values[i_1] += ((values[i_1 - 1] + values[i_1 + 1]) * (-1.58613431453704833984375));
-    }
-    for (int i_2 = 2; i_2 < 8; i_2 += 2)
-    {
-        values[i_2] += ((values[i_2 - 1] + values[i_2 + 1]) * (-0.052980117499828338623046875));
-    }
-    for (int i_3 = 3; i_3 < 7; i_3 += 2)
-    {
-        values[i_3] += ((values[i_3 - 1] + values[i_3 + 1]) * 0.88291108608245849609375);
-    }
-    values[4] += ((values[3] + values[5]) * 0.4435068666934967041015625);
-
-    float2 a = values[4] * 0.812893092632293701171875;
-    float2 b = values[5] * 1.23017406463623046875;
-    uint y_coord = uint(local_coord.x >> 1);
-    store_shared(y_coord, uint((2 * local_coord.y) + 0), float2(a.x, b.x), shared_block);
-    store_shared(y_coord, uint((2 * local_coord.y) + 1), float2(a.y, b.y), shared_block);
-}
-
-kernel void pyrowave_dwt(constant Registers& _108 [[buffer(0)]], texture2d<float> uTexture [[texture(0)]], texture2d_array<half, access::write> uOutput [[texture(1)]], sampler uTextureSmplr [[sampler(0)]], uint3 gl_WorkGroupID [[threadgroup_position_in_grid]], uint gl_SubgroupID [[simdgroup_index_in_threadgroup]], uint gl_SubgroupSize [[threads_per_simdgroup]], uint gl_SubgroupInvocationID [[thread_index_in_simdgroup]])
-{
-    threadgroup spvUnsafeArray<spvUnsafeArray<half2, 41>, 20> shared_block;
-    uint local_index = (gl_SubgroupID * gl_SubgroupSize) + gl_SubgroupInvocationID;
-    load_image_with_apron(shared_block, _108, gl_WorkGroupID, local_index, uTexture, uTextureSmplr);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    forward_transform8x2(shared_block, local_index);
-    forward_transform2x2(shared_block, local_index);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    forward_transform8x2(shared_block, local_index);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    int2 local_coord = unswizzle8x8(local_index);
-    for (int y = local_coord.y; y < 16; y += 8)
-    {
-        for (int x = local_coord.x * 2; x < 32; x += 16)
-        {
-            half2 v0 = shared_block[uint(y)][uint(x + 0)];
-            half2 v1 = shared_block[uint(y)][uint(x + 1)];
-            int2 base_image_coord = (int2(gl_WorkGroupID.xy) * int2(16)) + int2(x >> 1, y);
-            uOutput.write(half4(v0.xxxx), uint2(base_image_coord), 0u);
-            uOutput.write(half4(v0.yyyy), uint2(base_image_coord), 2u);
-            uOutput.write(half4(v1.xxxx), uint2(base_image_coord), 1u);
-            uOutput.write(half4(v1.yyyy), uint2(base_image_coord), 3u);
-        }
-    }
-}
-
-)PYROWAVE_MSL";
-
-static const char dwt_cbcr_fp16_storage_msl_source[] = R"PYROWAVE_MSL(
-#pragma clang diagnostic ignored "-Wmissing-prototypes"
-#pragma clang diagnostic ignored "-Wmissing-braces"
-
-#include <metal_stdlib>
-#include <simd/simd.h>
-
-using namespace metal;
-
-template<typename T, size_t Num>
-struct spvUnsafeArray
-{
-    T elements[Num ? Num : 1];
-
-    thread T& operator [] (size_t pos) thread { return elements[pos]; }
-    constexpr const thread T& operator [] (size_t pos) const thread { return elements[pos]; }
-    device T& operator [] (size_t pos) device { return elements[pos]; }
-    constexpr const device T& operator [] (size_t pos) const device { return elements[pos]; }
-    constexpr const constant T& operator [] (size_t pos) const constant { return elements[pos]; }
-    threadgroup T& operator [] (size_t pos) threadgroup { return elements[pos]; }
-    constexpr const threadgroup T& operator [] (size_t pos) const threadgroup { return elements[pos]; }
-};
-
-struct Registers
-{
-    int2 resolution;
-    float2 inv_resolution;
-    int2 aligned_resolution;
-};
-
-static inline __attribute__((always_inline))
-int2 unswizzle8x8(uint index)
-{
-    uint y = extract_bits(index, 0u, 1u);
-    uint x = extract_bits(index, 1u, 2u);
-    y |= (extract_bits(index, 3u, 2u) << 1u);
-    x |= (extract_bits(index, 5u, 1u) << 2u);
-    return int2(int(x), int(y));
-}
-
-static inline __attribute__((always_inline))
-float2 generate_mirror_uv(int2 coord, constant Registers& _108)
-{
-    coord -= int2(coord < int2(0));
-    coord += int2(1);
-    int2 end_mirrored_clamp = (int2(2) * _108.aligned_resolution) - _108.resolution;
-    int2 past_wrapped_coord = (coord + (int2(2) * (_108.resolution - _108.aligned_resolution))) + int2(1);
-    coord = select(min(coord, _108.resolution), past_wrapped_coord, coord >= end_mirrored_clamp);
-    return float2(coord) * _108.inv_resolution;
-}
-
-static inline __attribute__((always_inline))
-float2 fast_tile_uv(int2 coord, bool interior, constant Registers& _108)
-{
-    if (interior)
-    {
-        return float2(coord + int2(1)) * _108.inv_resolution;
-    }
-    return generate_mirror_uv(coord, _108);
-}
-
-static inline __attribute__((always_inline))
-float4 gather_comp(texture2d<float> tex, sampler s, float2 uv, uint comp)
-{
-    return (comp == 0u)
-        ? tex.gather(s, uv, int2(0), component::x).wzxy
-        : tex.gather(s, uv, int2(0), component::y).wzxy;
-}
-
-static inline __attribute__((always_inline))
-void store_shared(uint y, uint x, float2 v, threadgroup spvUnsafeArray<spvUnsafeArray<half2, 41>, 20>& shared_block)
-{
-    shared_block[y][x] = half2(v);
-}
-
-static inline __attribute__((always_inline))
-float2 load_shared(uint y, uint x, threadgroup spvUnsafeArray<spvUnsafeArray<half2, 41>, 20>& shared_block)
-{
-    return float2(shared_block[y][x]);
-}
-
-static inline __attribute__((always_inline))
-void load_image_with_apron_cbcr(threadgroup spvUnsafeArray<spvUnsafeArray<half2, 41>, 20>& shared_block, constant Registers& _108, uint3 gl_WorkGroupID, uint local_index, uint comp, texture2d<float> uTexture, sampler uTextureSmplr)
-{
-    int2 base_coord = (int2(gl_WorkGroupID.xy) * int2(32)) - int2(4);
+    int2 base_coord = (int2(wg_xy) * int2(32)) - int2(4);
     bool interior = (base_coord.x >= 0) && (base_coord.y >= 0) &&
                     ((base_coord.x + 39) < _108.resolution.x) &&
                     ((base_coord.y + 39) < _108.resolution.y);
 
     int2 local_coord0 = int2(2) * unswizzle8x8(local_index);
     int2 coord0 = base_coord + local_coord0;
-    float4 texels0 = gather_comp(uTexture, uTextureSmplr, fast_tile_uv(coord0, interior, _108), comp) - float4(0.5);
-    float4 texels1 = gather_comp(uTexture, uTextureSmplr, fast_tile_uv(coord0 + int2(16, 0), interior, _108), comp) - float4(0.5);
-    float4 texels2 = gather_comp(uTexture, uTextureSmplr, fast_tile_uv(coord0 + int2(0, 16), interior, _108), comp) - float4(0.5);
-    float4 texels3 = gather_comp(uTexture, uTextureSmplr, fast_tile_uv(coord0 + int2(16, 16), interior, _108), comp) - float4(0.5);
+    half4 texels0 = uTexture.gather(uTextureSmplr, fast_tile_uv(coord0, interior, _108), slice, int2(0), component::x).wzxy;
+    half4 texels1 = uTexture.gather(uTextureSmplr, fast_tile_uv(coord0 + int2(16, 0), interior, _108), slice, int2(0), component::x).wzxy;
+    half4 texels2 = uTexture.gather(uTextureSmplr, fast_tile_uv(coord0 + int2(0, 16), interior, _108), slice, int2(0), component::x).wzxy;
+    half4 texels3 = uTexture.gather(uTextureSmplr, fast_tile_uv(coord0 + int2(16, 16), interior, _108), slice, int2(0), component::x).wzxy;
     int local_coord0_y_half = local_coord0.y >> 1;
     store_shared(uint(local_coord0_y_half), uint(local_coord0.x + 0), texels0.xz, shared_block);
     store_shared(uint(local_coord0_y_half), uint(local_coord0.x + 1), texels0.yw, shared_block);
@@ -2248,19 +2078,19 @@ void load_image_with_apron_cbcr(threadgroup spvUnsafeArray<spvUnsafeArray<half2,
     store_shared(uint(local_coord0_y_half + 8), uint(local_coord0.x + 17), texels3.yw, shared_block);
 
     int2 local_coord = int2(int(32u + (2u * (local_index & 3u))), int(2u * (local_index >> 2u)));
-    float4 texels = gather_comp(uTexture, uTextureSmplr, fast_tile_uv(base_coord + local_coord, interior, _108), comp) - float4(0.5);
+    half4 texels = uTexture.gather(uTextureSmplr, fast_tile_uv(base_coord + local_coord, interior, _108), slice, int2(0), component::x).wzxy;
     store_shared(uint(local_coord.y >> 1), uint(local_coord.x + 0), texels.xz, shared_block);
     store_shared(uint(local_coord.y >> 1), uint(local_coord.x + 1), texels.yw, shared_block);
 
     int2 local_coord_1 = int2(int(2u * (local_index & 15u)), int(32u + (2u * (local_index >> 4u))));
-    float4 texels_1 = gather_comp(uTexture, uTextureSmplr, fast_tile_uv(base_coord + local_coord_1, interior, _108), comp) - float4(0.5);
+    half4 texels_1 = uTexture.gather(uTextureSmplr, fast_tile_uv(base_coord + local_coord_1, interior, _108), slice, int2(0), component::x).wzxy;
     store_shared(uint(local_coord_1.y >> 1), uint(local_coord_1.x + 0), texels_1.xz, shared_block);
     store_shared(uint(local_coord_1.y >> 1), uint(local_coord_1.x + 1), texels_1.yw, shared_block);
 
     if (local_index < 16u)
     {
         int2 local_coord_2 = int2(int(32u + (2u * (local_index & 3u))), int(32u + (2u * (local_index >> 2u))));
-        float4 texels_2 = gather_comp(uTexture, uTextureSmplr, fast_tile_uv(base_coord + local_coord_2, interior, _108), comp) - float4(0.5);
+        half4 texels_2 = uTexture.gather(uTextureSmplr, fast_tile_uv(base_coord + local_coord_2, interior, _108), slice, int2(0), component::x).wzxy;
         store_shared(uint(local_coord_2.y >> 1), uint(local_coord_2.x + 0), texels_2.xz, shared_block);
         store_shared(uint(local_coord_2.y >> 1), uint(local_coord_2.x + 1), texels_2.yw, shared_block);
     }
@@ -2333,7 +2163,7 @@ void forward_transform2x2(threadgroup spvUnsafeArray<spvUnsafeArray<half2, 41>, 
 }
 
 static inline __attribute__((always_inline))
-void store_dwt_output(threadgroup spvUnsafeArray<spvUnsafeArray<half2, 41>, 20>& shared_block, uint local_index, uint3 gl_WorkGroupID, texture2d_array<half, access::write> uOutput)
+void store_dwt_output_slices(threadgroup spvUnsafeArray<spvUnsafeArray<half2, 41>, 20>& shared_block, uint local_index, uint2 wg_xy, texture2d_array<half, access::write> uOutput, uint slice_base)
 {
     int2 local_coord = unswizzle8x8(local_index);
     for (int y = local_coord.y; y < 16; y += 8)
@@ -2342,37 +2172,267 @@ void store_dwt_output(threadgroup spvUnsafeArray<spvUnsafeArray<half2, 41>, 20>&
         {
             half2 v0 = shared_block[uint(y)][uint(x + 0)];
             half2 v1 = shared_block[uint(y)][uint(x + 1)];
-            int2 base_image_coord = (int2(gl_WorkGroupID.xy) * int2(16)) + int2(x >> 1, y);
-            uOutput.write(half4(v0.xxxx), uint2(base_image_coord), 0u);
-            uOutput.write(half4(v0.yyyy), uint2(base_image_coord), 2u);
-            uOutput.write(half4(v1.xxxx), uint2(base_image_coord), 1u);
-            uOutput.write(half4(v1.yyyy), uint2(base_image_coord), 3u);
+            int2 base_image_coord = (int2(wg_xy) * int2(16)) + int2(x >> 1, y);
+            uOutput.write(half4(v0.xxxx), uint2(base_image_coord), slice_base + 0u);
+            uOutput.write(half4(v0.yyyy), uint2(base_image_coord), slice_base + 2u);
+            uOutput.write(half4(v1.xxxx), uint2(base_image_coord), slice_base + 1u);
+            uOutput.write(half4(v1.yyyy), uint2(base_image_coord), slice_base + 3u);
         }
     }
 }
 
-kernel void pyrowave_dwt_cbcr(constant Registers& _108 [[buffer(0)]], texture2d<float> uTexture [[texture(0)]], texture2d_array<half, access::write> uOutputCb [[texture(1)]], texture2d_array<half, access::write> uOutputCr [[texture(2)]], sampler uTextureSmplr [[sampler(0)]], uint3 gl_WorkGroupID [[threadgroup_position_in_grid]], uint gl_LocalInvocationIndex [[thread_index_in_threadgroup]])
+kernel void pyrowave_dwt(constant Registers& _108 [[buffer(0)]], texture2d<float> uTexture [[texture(0)]], texture2d_array<half, access::write> uOutput [[texture(1)]], sampler uTextureSmplr [[sampler(0)]], uint3 gl_WorkGroupID [[threadgroup_position_in_grid]], uint gl_SubgroupID [[simdgroup_index_in_threadgroup]], uint gl_SubgroupSize [[threads_per_simdgroup]], uint gl_SubgroupInvocationID [[thread_index_in_simdgroup]])
 {
-    threadgroup spvUnsafeArray<spvUnsafeArray<half2, 41>, 20> shared_blocks[2];
-    uint comp = gl_LocalInvocationIndex >> 6u;
-    uint local_index = gl_LocalInvocationIndex & 63u;
-    threadgroup spvUnsafeArray<spvUnsafeArray<half2, 41>, 20>& shared_block = shared_blocks[comp];
-
-    load_image_with_apron_cbcr(shared_block, _108, gl_WorkGroupID, local_index, comp, uTexture, uTextureSmplr);
+    threadgroup spvUnsafeArray<spvUnsafeArray<half2, 41>, 20> shared_block;
+    uint local_index = (gl_SubgroupID * gl_SubgroupSize) + gl_SubgroupInvocationID;
+    load_image_with_apron(shared_block, _108, gl_WorkGroupID, local_index, uTexture, uTextureSmplr);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     forward_transform8x2(shared_block, local_index);
     forward_transform2x2(shared_block, local_index);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     forward_transform8x2(shared_block, local_index);
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (comp == 0u)
+    store_dwt_output_slices(shared_block, local_index, gl_WorkGroupID.xy, uOutput, 0u);
+}
+
+kernel void pyrowave_dwt_batched(constant Registers& _108 [[buffer(0)]], texture2d_array<half> uTexture [[texture(0)]], texture2d_array<half, access::write> uOutput [[texture(1)]], sampler uTextureSmplr [[sampler(0)]], uint3 gl_WorkGroupID [[threadgroup_position_in_grid]], uint gl_SubgroupID [[simdgroup_index_in_threadgroup]], uint gl_SubgroupSize [[threads_per_simdgroup]], uint gl_SubgroupInvocationID [[thread_index_in_simdgroup]])
+{
+    threadgroup spvUnsafeArray<spvUnsafeArray<half2, 41>, 20> shared_block;
+    uint local_index = (gl_SubgroupID * gl_SubgroupSize) + gl_SubgroupInvocationID;
+    uint slice_base = gl_WorkGroupID.z * 4u;
+    load_image_with_apron_array(shared_block, _108, gl_WorkGroupID.xy, slice_base, local_index, uTexture, uTextureSmplr);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    forward_transform8x2(shared_block, local_index);
+    forward_transform2x2(shared_block, local_index);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    forward_transform8x2(shared_block, local_index);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    store_dwt_output_slices(shared_block, local_index, gl_WorkGroupID.xy, uOutput, slice_base);
+}
+
+)PYROWAVE_MSL";
+
+static const char dwt_cbcr_fp16_storage_msl_source[] = R"PYROWAVE_MSL(
+#pragma clang diagnostic ignored "-Wmissing-prototypes"
+#pragma clang diagnostic ignored "-Wmissing-braces"
+
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using namespace metal;
+
+template<typename T, size_t Num>
+struct spvUnsafeArray
+{
+    T elements[Num ? Num : 1];
+
+    thread T& operator [] (size_t pos) thread { return elements[pos]; }
+    constexpr const thread T& operator [] (size_t pos) const thread { return elements[pos]; }
+    device T& operator [] (size_t pos) device { return elements[pos]; }
+    constexpr const device T& operator [] (size_t pos) const device { return elements[pos]; }
+    constexpr const constant T& operator [] (size_t pos) const constant { return elements[pos]; }
+    threadgroup T& operator [] (size_t pos) threadgroup { return elements[pos]; }
+    constexpr const threadgroup T& operator [] (size_t pos) const threadgroup { return elements[pos]; }
+};
+
+struct Registers
+{
+    int2 resolution;
+    float2 inv_resolution;
+    int2 aligned_resolution;
+};
+
+static inline __attribute__((always_inline))
+int2 unswizzle8x8(uint index)
+{
+    uint y = extract_bits(index, 0u, 1u);
+    uint x = extract_bits(index, 1u, 2u);
+    y |= (extract_bits(index, 3u, 2u) << 1u);
+    x |= (extract_bits(index, 5u, 1u) << 2u);
+    return int2(int(x), int(y));
+}
+
+static inline __attribute__((always_inline))
+float2 generate_mirror_uv(int2 coord, constant Registers& _108)
+{
+    coord -= int2(coord < int2(0));
+    coord += int2(1);
+    int2 end_mirrored_clamp = (int2(2) * _108.aligned_resolution) - _108.resolution;
+    int2 past_wrapped_coord = (coord + (int2(2) * (_108.resolution - _108.aligned_resolution))) + int2(1);
+    coord = select(min(coord, _108.resolution), past_wrapped_coord, coord >= end_mirrored_clamp);
+    return float2(coord) * _108.inv_resolution;
+}
+
+static inline __attribute__((always_inline))
+float2 fast_tile_uv(int2 coord, bool interior, constant Registers& _108)
+{
+    if (interior)
     {
-        store_dwt_output(shared_block, local_index, gl_WorkGroupID, uOutputCb);
+        return float2(coord + int2(1)) * _108.inv_resolution;
     }
-    else
+    return generate_mirror_uv(coord, _108);
+}
+
+static inline __attribute__((always_inline))
+void load_cbcr_pair(texture2d<float> tex, sampler s, float2 uv, thread float4& cb, thread float4& cr)
+{
+    cb = tex.gather(s, uv, int2(0), component::x).wzxy - float4(0.5);
+    cr = tex.gather(s, uv, int2(0), component::y).wzxy - float4(0.5);
+}
+
+static inline __attribute__((always_inline))
+void store_shared4(uint y, uint x, float2 cb, float2 cr, threadgroup spvUnsafeArray<spvUnsafeArray<half4, 41>, 20>& sb)
+{
+    sb[y][x] = half4(half2(cb), half2(cr));
+}
+
+static inline __attribute__((always_inline))
+void load_image_with_apron_cbcr(threadgroup spvUnsafeArray<spvUnsafeArray<half4, 41>, 20>& sb, constant Registers& _108, uint3 gl_WorkGroupID, uint local_index, texture2d<float> uTexture, sampler uTextureSmplr)
+{
+    int2 base_coord = (int2(gl_WorkGroupID.xy) * int2(32)) - int2(4);
+    bool interior = (base_coord.x >= 0) && (base_coord.y >= 0) &&
+                    ((base_coord.x + 39) < _108.resolution.x) &&
+                    ((base_coord.y + 39) < _108.resolution.y);
+
+    int2 local_coord0 = int2(2) * unswizzle8x8(local_index);
+    int2 coord0 = base_coord + local_coord0;
+    float4 cb0, cr0, cb1, cr1, cb2, cr2, cb3, cr3;
+    load_cbcr_pair(uTexture, uTextureSmplr, fast_tile_uv(coord0, interior, _108), cb0, cr0);
+    load_cbcr_pair(uTexture, uTextureSmplr, fast_tile_uv(coord0 + int2(16, 0), interior, _108), cb1, cr1);
+    load_cbcr_pair(uTexture, uTextureSmplr, fast_tile_uv(coord0 + int2(0, 16), interior, _108), cb2, cr2);
+    load_cbcr_pair(uTexture, uTextureSmplr, fast_tile_uv(coord0 + int2(16, 16), interior, _108), cb3, cr3);
+
+    int local_coord0_y_half = local_coord0.y >> 1;
+    store_shared4(uint(local_coord0_y_half), uint(local_coord0.x + 0), cb0.xz, cr0.xz, sb);
+    store_shared4(uint(local_coord0_y_half), uint(local_coord0.x + 1), cb0.yw, cr0.yw, sb);
+    store_shared4(uint(local_coord0_y_half), uint(local_coord0.x + 16), cb1.xz, cr1.xz, sb);
+    store_shared4(uint(local_coord0_y_half), uint(local_coord0.x + 17), cb1.yw, cr1.yw, sb);
+    store_shared4(uint(local_coord0_y_half + 8), uint(local_coord0.x + 0), cb2.xz, cr2.xz, sb);
+    store_shared4(uint(local_coord0_y_half + 8), uint(local_coord0.x + 1), cb2.yw, cr2.yw, sb);
+    store_shared4(uint(local_coord0_y_half + 8), uint(local_coord0.x + 16), cb3.xz, cr3.xz, sb);
+    store_shared4(uint(local_coord0_y_half + 8), uint(local_coord0.x + 17), cb3.yw, cr3.yw, sb);
+
+    int2 local_coord = int2(int(32u + (2u * (local_index & 3u))), int(2u * (local_index >> 2u)));
+    float4 cb, cr;
+    load_cbcr_pair(uTexture, uTextureSmplr, fast_tile_uv(base_coord + local_coord, interior, _108), cb, cr);
+    store_shared4(uint(local_coord.y >> 1), uint(local_coord.x + 0), cb.xz, cr.xz, sb);
+    store_shared4(uint(local_coord.y >> 1), uint(local_coord.x + 1), cb.yw, cr.yw, sb);
+
+    int2 local_coord_1 = int2(int(2u * (local_index & 15u)), int(32u + (2u * (local_index >> 4u))));
+    load_cbcr_pair(uTexture, uTextureSmplr, fast_tile_uv(base_coord + local_coord_1, interior, _108), cb, cr);
+    store_shared4(uint(local_coord_1.y >> 1), uint(local_coord_1.x + 0), cb.xz, cr.xz, sb);
+    store_shared4(uint(local_coord_1.y >> 1), uint(local_coord_1.x + 1), cb.yw, cr.yw, sb);
+
+    if (local_index < 16u)
     {
-        store_dwt_output(shared_block, local_index, gl_WorkGroupID, uOutputCr);
+        int2 local_coord_2 = int2(int(32u + (2u * (local_index & 3u))), int(32u + (2u * (local_index >> 2u))));
+        load_cbcr_pair(uTexture, uTextureSmplr, fast_tile_uv(base_coord + local_coord_2, interior, _108), cb, cr);
+        store_shared4(uint(local_coord_2.y >> 1), uint(local_coord_2.x + 0), cb.xz, cr.xz, sb);
+        store_shared4(uint(local_coord_2.y >> 1), uint(local_coord_2.x + 1), cb.yw, cr.yw, sb);
     }
+}
+
+static inline __attribute__((always_inline))
+void forward_transform8x2(threadgroup spvUnsafeArray<spvUnsafeArray<half4, 41>, 20>& sb, uint local_index)
+{
+    int2 local_coord = int2(int(8u * (local_index & 3u)), int(local_index >> 2u));
+    spvUnsafeArray<float4, 16> values;
+    for (int i = 0; i < 16; i++)
+    {
+        values[i] = float4(sb[uint(local_coord.y)][uint(local_coord.x + i)]);
+    }
+    for (int i_1 = 1; i_1 < 15; i_1 += 2)
+    {
+        values[i_1] += ((values[i_1 - 1] + values[i_1 + 1]) * (-1.58613431453704833984375));
+    }
+    for (int i_2 = 2; i_2 < 14; i_2 += 2)
+    {
+        values[i_2] += ((values[i_2 - 1] + values[i_2 + 1]) * (-0.052980117499828338623046875));
+    }
+    for (int i_3 = 3; i_3 < 13; i_3 += 2)
+    {
+        values[i_3] += ((values[i_3 - 1] + values[i_3 + 1]) * 0.88291108608245849609375);
+    }
+    for (int i_4 = 4; i_4 < 12; i_4 += 2)
+    {
+        values[i_4] += ((values[i_4 - 1] + values[i_4 + 1]) * 0.4435068666934967041015625);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int i_5 = 2; i_5 < 6; i_5++)
+    {
+        float4 a = values[(2 * i_5) + 0] * 0.812893092632293701171875;
+        float4 b = values[(2 * i_5) + 1] * 1.23017406463623046875;
+        int y_coord = (local_coord.x >> 1) + (i_5 - 2);
+        sb[uint(y_coord)][uint((2 * local_coord.y) + 0)] = half4(a.x, b.x, a.z, b.z);
+        sb[uint(y_coord)][uint((2 * local_coord.y) + 1)] = half4(a.y, b.y, a.w, b.w);
+    }
+}
+
+static inline __attribute__((always_inline))
+void forward_transform2x2(threadgroup spvUnsafeArray<spvUnsafeArray<half4, 41>, 20>& sb, uint local_index)
+{
+    int2 local_coord = int2(int(2u * (local_index & 15u)), int(16u + (local_index >> 4u)));
+    spvUnsafeArray<float4, 9> values;
+    for (int i = 0; i < 9; i++)
+    {
+        values[i] = float4(sb[uint(local_coord.y)][uint(local_coord.x + i)]);
+    }
+    for (int i_1 = 1; i_1 < 9; i_1 += 2)
+    {
+        values[i_1] += ((values[i_1 - 1] + values[i_1 + 1]) * (-1.58613431453704833984375));
+    }
+    for (int i_2 = 2; i_2 < 8; i_2 += 2)
+    {
+        values[i_2] += ((values[i_2 - 1] + values[i_2 + 1]) * (-0.052980117499828338623046875));
+    }
+    for (int i_3 = 3; i_3 < 7; i_3 += 2)
+    {
+        values[i_3] += ((values[i_3 - 1] + values[i_3 + 1]) * 0.88291108608245849609375);
+    }
+    values[4] += ((values[3] + values[5]) * 0.4435068666934967041015625);
+
+    float4 a = values[4] * 0.812893092632293701171875;
+    float4 b = values[5] * 1.23017406463623046875;
+    uint y_coord = uint(local_coord.x >> 1);
+    sb[y_coord][uint((2 * local_coord.y) + 0)] = half4(a.x, b.x, a.z, b.z);
+    sb[y_coord][uint((2 * local_coord.y) + 1)] = half4(a.y, b.y, a.w, b.w);
+}
+
+static inline __attribute__((always_inline))
+void store_dwt_output(threadgroup spvUnsafeArray<spvUnsafeArray<half4, 41>, 20>& sb, uint local_index, uint3 gl_WorkGroupID, texture2d_array<half, access::write> uOutput)
+{
+    int2 local_coord = unswizzle8x8(local_index);
+    for (int y = local_coord.y; y < 16; y += 8)
+    {
+        for (int x = local_coord.x * 2; x < 32; x += 16)
+        {
+            half4 v0 = sb[uint(y)][uint(x + 0)];
+            half4 v1 = sb[uint(y)][uint(x + 1)];
+            uint2 base = uint2((int2(gl_WorkGroupID.xy) * int2(16)) + int2(x >> 1, y));
+            uOutput.write(half4(v0.x), base, 4u);
+            uOutput.write(half4(v0.y), base, 6u);
+            uOutput.write(half4(v1.x), base, 5u);
+            uOutput.write(half4(v1.y), base, 7u);
+            uOutput.write(half4(v0.z), base, 8u);
+            uOutput.write(half4(v0.w), base, 10u);
+            uOutput.write(half4(v1.z), base, 9u);
+            uOutput.write(half4(v1.w), base, 11u);
+        }
+    }
+}
+
+kernel void pyrowave_dwt_cbcr(constant Registers& _108 [[buffer(0)]], texture2d<float> uTexture [[texture(0)]], texture2d_array<half, access::write> uOutput [[texture(1)]], sampler uTextureSmplr [[sampler(0)]], uint3 gl_WorkGroupID [[threadgroup_position_in_grid]], uint gl_LocalInvocationIndex [[thread_index_in_threadgroup]])
+{
+    threadgroup spvUnsafeArray<spvUnsafeArray<half4, 41>, 20> shared_block;
+
+    load_image_with_apron_cbcr(shared_block, _108, gl_WorkGroupID, gl_LocalInvocationIndex, uTexture, uTextureSmplr);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    forward_transform8x2(shared_block, gl_LocalInvocationIndex);
+    forward_transform2x2(shared_block, gl_LocalInvocationIndex);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    forward_transform8x2(shared_block, gl_LocalInvocationIndex);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    store_dwt_output(shared_block, gl_LocalInvocationIndex, gl_WorkGroupID, uOutput);
 }
 
 )PYROWAVE_MSL";
@@ -3079,9 +3139,14 @@ struct Registers
     float2 inv_resolution;
     float input_layer;
     float quant_resolution;
-    int block_offset;
-    int block_stride;
+    int block_offset_8x8;
+    int block_stride_8x8;
     float rdo_distortion_scale;
+    int block_offset_32x32;
+    int block_stride_32x32;
+    uint num_blocks_aligned;
+    uint block_index_shamt;
+    uint frame_gen;
 };
 
 struct BlockMeta
@@ -3095,22 +3160,10 @@ struct SSBOMeta
     BlockMeta meta[1];
 };
 
-struct BlockMeta_1
-{
-    uint code_word;
-    uint offset;
-};
-
-struct QuantStats
-{
-    half square_error;
-    ushort payload_cost;
-};
-
 struct BlockStats
 {
-    uint num_planes;
-    QuantStats errors[15];
+    ushort num_planes;
+    ushort payload_cost[15];
 };
 
 struct SSBOBlockStats
@@ -3118,17 +3171,27 @@ struct SSBOBlockStats
     BlockStats stats[1];
 };
 
-struct QuantStats_1
-{
-    half square_error;
-    ushort payload_cost;
-};
-
 struct Payloads
 {
     uint counter;
     char _m1_pad[4];
     uchar data[1];
+};
+
+struct RDOperation
+{
+    int quant;
+    uint block_offset_saving;
+};
+
+struct Buckets
+{
+    uint count;
+    uint consumed_payload;
+    uint _m1_pad[6];
+    uint consumed_subdiv[8];
+    uint total_savings_per_bucket[2048];
+    RDOperation rdo_operations[1];
 };
 
 static inline __attribute__((always_inline))
@@ -3181,11 +3244,11 @@ void compute_quant_scale(thread const float& max_wave_texels, thread uint& quant
 }
 
 static inline __attribute__((always_inline))
-QuantResult compute_quant_stats_q0(int4 abs_q0, int4 abs_q1, int msb, int block4x2_max)
+QuantResult compute_quant_stats_q0(ushort4 abs_q0, ushort4 abs_q1, int msb, int block4x2_max)
 {
-    int4 nz0 = select(int4(0), int4(1), abs_q0 != int4(0));
-    int4 nz1 = select(int4(0), int4(1), abs_q1 != int4(0));
-    int4 sum_v = nz0 + nz1;
+    ushort4 nz0 = select(ushort4(0), ushort4(1), abs_q0 != ushort4(0));
+    ushort4 nz1 = select(ushort4(0), ushort4(1), abs_q1 != ushort4(0));
+    ushort4 sum_v = nz0 + nz1;
     uint sig = uint((sum_v.x + sum_v.y) + (sum_v.z + sum_v.w));
     uint wave8_num_significants = clustered8_sum(sig);
 
@@ -3216,48 +3279,536 @@ int scan_clustered8(thread int& v, thread uint& gl_SubgroupInvocationID)
     return v;
 }
 
-kernel void pyrowave_wavelet_quant(constant Registers& registers [[buffer(0)]], device SSBOMeta& block_meta [[buffer(1)]], device SSBOBlockStats& block_stats [[buffer(2)]], device Payloads& payload_data [[buffer(3)]], texture2d_array<float> uTexture [[texture(0)]], sampler uTextureSmplr [[sampler(0)]], uint gl_SubgroupInvocationID [[thread_index_in_simdgroup]], uint gl_SubgroupID [[simdgroup_index_in_threadgroup]], uint gl_SubgroupSize [[threads_per_simdgroup]], uint3 gl_WorkGroupID [[threadgroup_position_in_grid]])
+static inline __attribute__((always_inline))
+uint distortion_to_bucket_index(float d, float cost, float d_base, float cost_base)
+{
+    if (cost == cost_base)
+    {
+        return 0u;
+    }
+    float index = 60.0 + (2.0 * log2(fast::max(d - d_base, 0.0) / (cost_base - cost)));
+    return uint(fast::max(index + 0.5, 0.0));
+}
+
+static inline __attribute__((always_inline))
+uint inclusive_max_clustered16(uint v, uint gl_SubgroupInvocationID)
+{
+    v = min(v, 112u + gl_SubgroupInvocationID);
+    for (uint i = 1u; i < 16u; i *= 2u)
+    {
+        uint up = simd_shuffle_up(v, ushort(i)) + i;
+        v = max(v, (gl_SubgroupInvocationID >= i) ? up : 0u);
+    }
+    return v;
+}
+
+static inline __attribute__((always_inline))
+void emit_rdo_operations(uint gl_SubgroupInvocationID, threadgroup uint (&shared_rate_cost)[16], threadgroup float (&shared_distortion)[16], device Buckets& buckets, uint3 gl_WorkGroupID, constant Registers& registers)
+{
+    float cost;
+    float distortion;
+    if (gl_SubgroupInvocationID < 16u)
+    {
+        cost = float(shared_rate_cost[gl_SubgroupInvocationID]);
+        distortion = shared_distortion[gl_SubgroupInvocationID];
+    }
+    else
+    {
+        cost = float(shared_rate_cost[0]);
+        distortion = 1000000015047466219876688855040.0;
+    }
+    uint bucket_index = distortion_to_bucket_index(distortion, cost, shared_distortion[0], float(shared_rate_cost[0]));
+    if (gl_SubgroupInvocationID == 0u)
+    {
+        bucket_index = 0u;
+    }
+    uint inclusive_bucket_index = inclusive_max_clustered16(bucket_index, gl_SubgroupInvocationID);
+    int2 block32x32_index = int2(gl_WorkGroupID.xy);
+    int block_index = (registers.block_offset_32x32 + (block32x32_index.y * registers.block_stride_32x32)) + block32x32_index.x;
+    uint subdivision = uint(block_index >> int(registers.block_index_shamt));
+    if (gl_SubgroupInvocationID == 0u)
+    {
+        uint unquantized_cost = shared_rate_cost[0];
+        if (unquantized_cost != 0u)
+        {
+            atomic_fetch_add_explicit((device atomic_uint*)&buckets.consumed_subdiv[subdivision & 7u], unquantized_cost, memory_order_relaxed);
+        }
+    }
+    else if (gl_SubgroupInvocationID < 16u)
+    {
+        uint saving = shared_rate_cost[gl_SubgroupInvocationID - 1u] - shared_rate_cost[gl_SubgroupInvocationID];
+        if (saving != 0u)
+        {
+            atomic_fetch_add_explicit((device atomic_uint*)&buckets.total_savings_per_bucket[(inclusive_bucket_index * 16u) + subdivision], saving, memory_order_relaxed);
+            RDOperation _242;
+            _242.quant = int((registers.frame_gen << 4u) | gl_SubgroupInvocationID);
+            _242.block_offset_saving = uint(block_index) | (saving << uint(16));
+            buckets.rdo_operations[uint(block_index) + (inclusive_bucket_index * registers.num_blocks_aligned)] = _242;
+        }
+    }
+}
+
+kernel void pyrowave_wavelet_quant_analyze(constant Registers& registers [[buffer(0)]], device SSBOMeta& block_meta [[buffer(1)]], device SSBOBlockStats& block_stats [[buffer(2)]], device Payloads& payload_data [[buffer(3)]], device Buckets& buckets [[buffer(4)]], texture2d_array<float> uTexture [[texture(0)]], sampler uTextureSmplr [[sampler(0)]], uint gl_SubgroupInvocationID [[thread_index_in_simdgroup]], uint gl_SubgroupID [[simdgroup_index_in_threadgroup]], uint gl_SubgroupSize [[threads_per_simdgroup]], uint3 gl_WorkGroupID [[threadgroup_position_in_grid]])
 {
     threadgroup uint tg_simd_totals[4];
     threadgroup uint tg_global_base;
+    threadgroup uint tg_total_bytes;
+    threadgroup half tg_err[16][17];
+    threadgroup ushort tg_cost[16][17];
+    threadgroup uchar tg_num_planes[16];
+    threadgroup uint shared_rate_cost[16];
+    threadgroup float shared_distortion[16];
 
     uint local_index = (gl_SubgroupID * gl_SubgroupSize) + gl_SubgroupInvocationID;
-    uint block_local_index = extract_bits(local_index, uint(0), uint(3));
-    uint block_x = extract_bits(local_index, uint(3), uint(2));
-    uint block_y = extract_bits(local_index, uint(5), uint(2));
-    uint param = block_local_index << uint(3);
-    int2 local_coord = unswizzle8x8(param);
-    int2 coord = int2(gl_WorkGroupID.xy) * int2(32);
-    coord += (int2(8) * int2(int(block_x), int(block_y)));
-    coord += local_coord;
-    int2 block_index_8x8 = (int2(4) * int2(gl_WorkGroupID.xy)) + int2(int(block_x), int(block_y));
-    bool in_bounds = all(block_index_8x8 < registers.resolution_8x8_blocks);
+    {
+        uint block_local_index = extract_bits(local_index, uint(0), uint(3));
+        uint block_x = extract_bits(local_index, uint(3), uint(2));
+        uint block_y = extract_bits(local_index, uint(5), uint(2));
+        uint block_b = local_index >> 3u;
+        uint param = block_local_index << uint(3);
+        int2 local_coord = unswizzle8x8(param);
+        int2 coord = int2(gl_WorkGroupID.xy) * int2(32);
+        coord += (int2(8) * int2(int(block_x), int(block_y)));
+        coord += local_coord;
+        int2 block_index_8x8 = (int2(4) * int2(gl_WorkGroupID.xy)) + int2(int(block_x), int(block_y));
+        bool in_bounds = all(block_index_8x8 < registers.resolution_8x8_blocks);
+
+        uint quant_code = 6u;
+        float quant_scale = 1.0;
+        float err_scale = 0.0;
+        ushort4 abs_quant_texels0 = ushort4(0);
+        ushort4 abs_quant_texels1 = ushort4(0);
+        float4 abs_v0 = float4(0.0);
+        float4 abs_v1 = float4(0.0);
+        uint sign_byte = 0u;
+        int max_absolute_value = 0;
+        int block4x2_max = 0;
+        int msb = -1;
+        QuantResult q0_result = {};
+        int scan = 0;
+        bool active_nonzero = false;
+
+        if (in_bounds)
+        {
+            float3 uv = float3(float2(coord) * registers.inv_resolution, registers.input_layer);
+            float4 texels0 = uTexture.gather(uTextureSmplr, uv.xy, uint(rint(uv.z)), int2(1), component::x).wxzy * registers.quant_resolution;
+            float4 texels1 = uTexture.gather(uTextureSmplr, uv.xy, uint(rint(uv.z)), int2(3, 1), component::x).wxzy * registers.quant_resolution;
+
+            float4 p0 = abs(texels0);
+            float4 p1 = abs(texels1);
+            float max_subblock_texel = fast::max(max4(p0), max4(p1));
+            float max_wave_texels = clustered8_max(max_subblock_texel);
+            compute_quant_scale(max_wave_texels, quant_code, quant_scale);
+
+            texels0 = texels0 * quant_scale;
+            texels1 = texels1 * quant_scale;
+            uint4 sb0 = uint4(texels0 < float4(0.0)) << uint4(0u, 1u, 2u, 3u);
+            uint4 sb1 = uint4(texels1 < float4(0.0)) << uint4(4u, 5u, 6u, 7u);
+            sign_byte = (sb0.x | sb0.y) | (sb0.z | sb0.w) | (sb1.x | sb1.y) | (sb1.z | sb1.w);
+
+            max_wave_texels = spvFMul(max_wave_texels, quant_scale);
+            max_subblock_texel = spvFMul(max_subblock_texel, quant_scale);
+
+            float overall_quant_scale = registers.quant_resolution * quant_scale;
+            float inv_quant = 1.0 / overall_quant_scale;
+            float inv_quant_squared = inv_quant * inv_quant;
+            err_scale = registers.rdo_distortion_scale * inv_quant_squared;
+
+            abs_v0 = abs(texels0);
+            abs_v1 = abs(texels1);
+            abs_quant_texels0 = ushort4(fast::min(abs_v0, float4(65535.0)));
+            abs_quant_texels1 = ushort4(fast::min(abs_v1, float4(65535.0)));
+            max_absolute_value = int(max_wave_texels);
+            block4x2_max = int(max_subblock_texel);
+
+            if (max_absolute_value != 0)
+            {
+                active_nonzero = true;
+                msb = spvFindSMSB(max_absolute_value);
+                q0_result = compute_quant_stats_q0(abs_quant_texels0, abs_quant_texels1, msb, block4x2_max);
+                int encode_cost = q0_result.encode_cost_early;
+                scan = scan_clustered8(encode_cost, gl_SubgroupInvocationID);
+            }
+        }
+
+        // Aggregate per-block payload allocations across the entire 128-thread workgroup so all threads
+        // hit both barriers uniformly and emit at most one global atomic per threadgroup (16x fewer atomics).
+        uint block_bytes = (active_nonzero && (gl_SubgroupInvocationID & 7u) == 7u) ? uint(scan) : 0u;
+        uint simd_off = simd_prefix_exclusive_sum(block_bytes);
+        uint simd_total = simd_sum(block_bytes);
+        if (gl_SubgroupInvocationID == 0u)
+        {
+            tg_simd_totals[gl_SubgroupID] = simd_total;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (local_index == 0u)
+        {
+            uint running = 0u;
+            for (uint s = 0u; s < 4u; s++)
+            {
+                uint v = tg_simd_totals[s];
+                tg_simd_totals[s] = running;
+                running += v;
+            }
+            tg_total_bytes = running;
+            tg_global_base = (running > 0u)
+                ? atomic_fetch_add_explicit((device atomic_uint*)&payload_data.counter, running, memory_order_relaxed)
+                : 0u;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (in_bounds && max_absolute_value == 0)
+        {
+            if ((gl_SubgroupInvocationID & 7u) == 0u)
+            {
+                uint block_index = uint((registers.block_offset_8x8 + (block_index_8x8.y * registers.block_stride_8x8)) + block_index_8x8.x);
+                block_meta.meta[block_index] = BlockMeta{ 0u, 0u };
+                block_stats.stats[block_index].num_planes = ushort(0u);
+                block_stats.stats[block_index].payload_cost[0] = ushort(0u);
+            }
+        }
+
+        if (tg_total_bytes == 0u)
+        {
+            return;
+        }
+
+        if (!in_bounds || max_absolute_value == 0)
+        {
+            if ((gl_SubgroupInvocationID & 7u) == 0u)
+            {
+                tg_num_planes[block_b] = uchar(0u);
+                tg_err[block_b][0] = half(0.0);
+                tg_cost[block_b][0] = ushort(0u);
+            }
+        }
+        else
+        {
+            uint block_index = uint((registers.block_offset_8x8 + (block_index_8x8.y * registers.block_stride_8x8)) + block_index_8x8.x);
+            uint block_offset_in_simd = simd_shuffle(simd_off, ushort(gl_SubgroupInvocationID | 7u));
+            uint global_offset = tg_global_base + tg_simd_totals[gl_SubgroupID] + block_offset_in_simd;
+            scan -= q0_result.encode_cost_early;
+
+            int quality_planes = q0_result.quality_planes;
+            uint code_word = uint(quality_planes << 16);
+            code_word = insert_bits(code_word, quant_code, uint(20), uint(4));
+            uint plane_code = uint(spvFindSMSB(q0_result.block4x2_shifted) + 1);
+            uint merged_plane_code = plane_code << ((gl_SubgroupInvocationID & 7u) * 2u);
+            merged_plane_code |= spvSubgroupShuffleXor(merged_plane_code, 1u);
+            merged_plane_code |= spvSubgroupShuffleXor(merged_plane_code, 2u);
+            merged_plane_code |= spvSubgroupShuffleXor(merged_plane_code, 4u);
+            code_word |= merged_plane_code;
+
+            int b42_msb = spvFindSMSB(block4x2_max);
+            float full_zero_err = (dot(abs_v0, abs_v0) + dot(abs_v1, abs_v1)) * err_scale;
+            float total_zero_err = clustered8_sum(full_zero_err);
+
+            if ((gl_SubgroupInvocationID & 7u) == 0u)
+            {
+                block_meta.meta[block_index] = BlockMeta{ code_word, global_offset };
+                ushort num_p = ushort(msb + 1);
+                ushort cost0 = ushort(short(q0_result.encode_cost_late_bits));
+                block_stats.stats[block_index].num_planes = num_p;
+                block_stats.stats[block_index].payload_cost[0] = cost0;
+                block_stats.stats[block_index].payload_cost[msb + 1] = ushort(0u);
+
+                tg_num_planes[block_b] = uchar(msb + 1);
+                tg_err[block_b][0] = half(0.0);
+                tg_cost[block_b][0] = cost0;
+                tg_err[block_b][msb + 1] = half(fast::min(total_zero_err, 60000.0));
+                tg_cost[block_b][msb + 1] = ushort(0u);
+            }
+
+            ushort q_mask = ushort(0xFFFEu);
+            ushort half_step = ushort(1u);
+            for (int q = 1; q <= msb; q++)
+            {
+                uint sig = 0u;
+                float sq_err = full_zero_err;
+                int planes = max((msb - q) - 2, 0);
+                if (q <= b42_msb)
+                {
+                    ushort4 f0 = abs_quant_texels0 & q_mask;
+                    ushort4 f1 = abs_quant_texels1 & q_mask;
+                    bool4 nz0 = f0 != ushort4(0);
+                    bool4 nz1 = f1 != ushort4(0);
+                    ushort4 sig_v = select(ushort4(0), ushort4(1), nz0) + select(ushort4(0), ushort4(1), nz1);
+                    sig = uint((sig_v.x + sig_v.y) + (sig_v.z + sig_v.w));
+                    float4 rec0 = float4(select(ushort4(0), f0 | half_step, nz0));
+                    float4 rec1 = float4(select(ushort4(0), f1 | half_step, nz1));
+                    float4 d0 = abs_v0 - rec0;
+                    float4 d1 = abs_v1 - rec1;
+                    sq_err = (dot(d0, d0) + dot(d1, d1)) * err_scale;
+                    planes = max(planes, (b42_msb - q) + 1);
+                }
+                uint packed_sum = clustered8_sum((uint(planes) << 8u) | sig);
+                float square_error = clustered8_sum(sq_err);
+                if ((gl_SubgroupInvocationID & 7u) == 0u)
+                {
+                    ushort p_cost = ushort(short((8 * int(packed_sum >> 8u)) + int(packed_sum & 255u)));
+                    block_stats.stats[block_index].payload_cost[q] = p_cost;
+                    tg_err[block_b][q] = half(fast::min(square_error, 60000.0));
+                    tg_cost[block_b][q] = p_cost;
+                }
+                q_mask <<= 1u;
+                half_step <<= 1u;
+            }
+
+            uint byte_offset = uint(scan) + global_offset;
+            bool need_sign = (q0_result.block4x2_shifted != 0) || (quality_planes != 0);
+            if (need_sign)
+            {
+                payload_data.data[byte_offset++] = uchar(sign_byte);
+                int plane_iterations = quality_planes + int(plane_code);
+                int q_1 = plane_iterations - 1;
+                do
+                {
+                    ushort4 s0 = ((abs_quant_texels0 >> ushort(q_1)) & ushort4(1u)) << ushort4(0u, 1u, 2u, 3u);
+                    ushort4 s1 = ((abs_quant_texels1 >> ushort(q_1)) & ushort4(1u)) << ushort4(4u, 5u, 6u, 7u);
+                    uint s = uint((s0.x | s0.y) | (s0.z | s0.w) | (s1.x | s1.y) | (s1.z | s1.w));
+                    payload_data.data[byte_offset++] = uchar(s);
+                    q_1--;
+                } while (q_1 >= 0);
+            }
+        }
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint simd_half = gl_SubgroupInvocationID >> 4u;
+    uint lane16 = gl_SubgroupInvocationID & 15u;
+    uint q_base = (gl_SubgroupID << 1u) | simd_half;
+    uint num_p = uint(tg_num_planes[lane16]);
+    for (uint pass = 0u; pass < 2u; pass++)
+    {
+        uint q = q_base + (pass << 3u);
+        uint clamped_q = min(q, num_p);
+        float dist = float(tg_err[lane16][clamped_q]);
+        uint cost = uint(tg_cost[lane16][clamped_q]);
+        if (cost != 0u)
+        {
+            cost += 24u;
+        }
+        cost = quad_sum(cost);
+        cost += simd_shuffle_xor(cost, ushort(4));
+        cost += simd_shuffle_xor(cost, ushort(8));
+        dist = quad_sum(dist);
+        dist += simd_shuffle_xor(dist, ushort(4));
+        dist += simd_shuffle_xor(dist, ushort(8));
+        if (lane16 == 0u)
+        {
+            if (cost != 0u)
+            {
+                cost += 64u;
+            }
+            shared_rate_cost[q] = (cost + 31u) >> 5u;
+            shared_distortion[q] = dist;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (gl_SubgroupID == 0u)
+    {
+        emit_rdo_operations(gl_SubgroupInvocationID, shared_rate_cost, shared_distortion, buckets, gl_WorkGroupID, registers);
+    }
+}
+
+)PYROWAVE_MSL";
+
+static const char quant_pack_q0_msl_source[] = R"PYROWAVE_MSL(
+#pragma clang diagnostic ignored "-Wunused-variable"
+#pragma clang diagnostic ignored "-Wmissing-prototypes"
+
+#include <metal_stdlib>
+#include <simd/simd.h>
+#include <metal_atomic>
+
+using namespace metal;
+
+template<typename T>
+inline T spvFindSMSB(T x)
+{
+    T v = select(x, T(-1) - x, x < T(0));
+    return select(clz(T(0)) - (clz(v) + T(1)), T(-1), v == T(0));
+}
+
+template<typename T>
+[[clang::optnone]] T spvFMul(T l, T r)
+{
+    return fma(l, r, T(0));
+}
+
+template<typename T>
+static inline __attribute__((always_inline))
+T clustered8_max(T value)
+{
+    T q = quad_max(value);
+    return max(q, simd_shuffle_xor(q, ushort(4)));
+}
+
+static inline __attribute__((always_inline))
+int2 unswizzle8x8(uint index)
+{
+    uint y = extract_bits(index, 0u, 1u);
+    uint x = extract_bits(index, 1u, 2u);
+    y |= (extract_bits(index, 3u, 2u) << 1u);
+    x |= (extract_bits(index, 5u, 1u) << 2u);
+    return int2(int(x), int(y));
+}
+
+static inline __attribute__((always_inline))
+float max4(float4 v)
+{
+    float2 v2 = fast::max(v.xy, v.zw);
+    return fast::max(v2.x, v2.y);
+}
+
+static inline __attribute__((always_inline))
+uint encode_quant_scale(float scale)
+{
+    return uint(ceil((scale - 0.25) * 8.0));
+}
+
+static inline __attribute__((always_inline))
+float decode_quant_scale(uint code)
+{
+    return (float(code) / 8.0) + 0.25;
+}
+
+static inline __attribute__((always_inline))
+void compute_quant_scale(float max_wave_texels, thread uint& quant_code, thread float& quant_scale)
+{
+    if (max_wave_texels < 1.0)
+    {
+        quant_code = 6u;
+        quant_scale = 1.0;
+    }
+    else
+    {
+        int e = 0;
+        (void)frexp(max_wave_texels - 0.25, e);
+        float target_max = float(1 << e) - 0.25;
+        float inv_scale = max_wave_texels / target_max;
+        quant_code = encode_quant_scale(inv_scale);
+        quant_scale = 1.0 / decode_quant_scale(quant_code);
+    }
+}
+
+struct QuantPackQ0Push
+{
+    int2 resolution_8x8_blocks;
+    float2 inv_resolution;
+    uint band_desc_offset;
+    uint sequence_code;
+    uint max_bitstream_words;
+    uint _pad;
+};
+
+struct LevelBandPackDesc
+{
+    uint input_layer;
+    float quant_resolution;
+    uint quant_resolution_code;
+    int block_offset_32x32;
+    int block_stride_32x32;
+};
+
+struct BitstreamPayload
+{
+    uint data[1];
+};
+
+struct BitstreamPayload16Bit
+{
+    ushort data[1];
+};
+
+struct BitstreamPayload8Bit
+{
+    uchar data[1];
+};
+
+struct BitstreamPacket
+{
+    uint offset;
+    uint num_words;
+};
+
+struct BitstreamMeta
+{
+    BitstreamPacket packets[1];
+};
+
+struct BitstreamSummary
+{
+    uint total_words;
+    uint num_non_zero_blocks;
+};
+
+kernel void pyrowave_quant_pack_q0(
+    constant QuantPackQ0Push& regs [[buffer(0)]],
+    device void* spvBufferAliasSet0Binding0 [[buffer(1)]],
+    device BitstreamMeta& bitstream_meta [[buffer(2)]],
+    constant LevelBandPackDesc* bands [[buffer(3)]],
+    device BitstreamSummary& summary [[buffer(4)]],
+    texture2d_array<float> uTexture [[texture(0)]],
+    sampler uTextureSmplr [[sampler(0)]],
+    uint gl_SubgroupInvocationID [[thread_index_in_simdgroup]],
+    uint gl_SubgroupID [[simdgroup_index_in_threadgroup]],
+    uint gl_SubgroupSize [[threads_per_simdgroup]],
+    uint3 gl_WorkGroupID [[threadgroup_position_in_grid]])
+{
+    device auto& bitstream_data = *(device BitstreamPayload*)spvBufferAliasSet0Binding0;
+    device auto& bitstream_data_16b = *(device BitstreamPayload16Bit*)spvBufferAliasSet0Binding0;
+    device auto& bitstream_data_8b = *(device BitstreamPayload8Bit*)spvBufferAliasSet0Binding0;
+
+    threadgroup uint tg_sg_ballot[4];
+    threadgroup uint tg_sg_planes[4];
+    threadgroup uint tg_sg_signs[4];
+    threadgroup uint shared_sign_bank[32];
+    threadgroup uint tg_ballot;
+    threadgroup uint tg_total_subs;
+    threadgroup uint tg_total_planes;
+    threadgroup uint tg_total_signs;
+    threadgroup uint tg_payload_words;
+    threadgroup uint tg_global_offset;
+
+    constant LevelBandPackDesc& b = bands[regs.band_desc_offset + gl_WorkGroupID.z];
+
+    uint sg = gl_SubgroupID;
+    uint lane = gl_SubgroupInvocationID;
+    uint local_index = (sg * gl_SubgroupSize) + lane;
+
+    uint block_local_index = extract_bits(local_index, 0u, 3u);
+    uint block_x = extract_bits(local_index, 3u, 2u);
+    uint block_y = extract_bits(local_index, 5u, 2u);
+    int2 local_coord = unswizzle8x8(block_local_index << 3u);
+    int2 coord = (int2(gl_WorkGroupID.xy) * int2(32)) + (int2(8) * int2(int(block_x), int(block_y))) + local_coord;
+    int2 block8x8_index = (int2(4) * int2(gl_WorkGroupID.xy)) + int2(int(block_x), int(block_y));
+    bool in_bounds = all(block8x8_index < regs.resolution_8x8_blocks);
 
     uint quant_code = 6u;
-    float quant_scale = 1.0;
-    float err_scale = 0.0;
-    int4 abs_quant_texels0 = int4(0);
-    int4 abs_quant_texels1 = int4(0);
-    float4 abs_v0 = float4(0.0);
-    float4 abs_v1 = float4(0.0);
+    ushort4 abs_quant_texels0 = ushort4(0);
+    ushort4 abs_quant_texels1 = ushort4(0);
     uint sign_byte = 0u;
-    int max_absolute_value = 0;
-    int block4x2_max = 0;
-    int msb = -1;
-    QuantResult q0_result = {};
-    int scan = 0;
-    bool active_nonzero = false;
+    uint plane_code = 0u;
+    int quality_planes = 0;
+    uint num_planes_4x2 = 0u;
+    uint sig_mask = 0u;
+    uint sig_count = 0u;
+    bool active_subblock = false;
 
     if (in_bounds)
     {
-        float3 uv = float3(float2(coord) * registers.inv_resolution, registers.input_layer);
-        float4 texels0 = uTexture.gather(uTextureSmplr, uv.xy, uint(rint(uv.z)), int2(1), component::x).wxzy * registers.quant_resolution;
-        float4 texels1 = uTexture.gather(uTextureSmplr, uv.xy, uint(rint(uv.z)), int2(3, 1), component::x).wxzy * registers.quant_resolution;
+        float2 uv = float2(coord) * regs.inv_resolution;
+        float4 texels0 = uTexture.gather(uTextureSmplr, uv, b.input_layer, int2(1), component::x).wxzy * b.quant_resolution;
+        float4 texels1 = uTexture.gather(uTextureSmplr, uv, b.input_layer, int2(3, 1), component::x).wxzy * b.quant_resolution;
 
         float4 p0 = abs(texels0);
         float4 p1 = abs(texels1);
         float max_subblock_texel = fast::max(max4(p0), max4(p1));
         float max_wave_texels = clustered8_max(max_subblock_texel);
+        float quant_scale = 1.0;
         compute_quant_scale(max_wave_texels, quant_code, quant_scale);
 
         texels0 = texels0 * quant_scale;
@@ -3269,159 +3820,198 @@ kernel void pyrowave_wavelet_quant(constant Registers& registers [[buffer(0)]], 
         max_wave_texels = spvFMul(max_wave_texels, quant_scale);
         max_subblock_texel = spvFMul(max_subblock_texel, quant_scale);
 
-        float overall_quant_scale = registers.quant_resolution * quant_scale;
-        float inv_quant = 1.0 / overall_quant_scale;
-        float inv_quant_squared = inv_quant * inv_quant;
-        err_scale = registers.rdo_distortion_scale * inv_quant_squared;
-
-        abs_v0 = abs(texels0);
-        abs_v1 = abs(texels1);
-        abs_quant_texels0 = int4(abs_v0);
-        abs_quant_texels1 = int4(abs_v1);
-        max_absolute_value = int(max_wave_texels);
-        block4x2_max = int(max_subblock_texel);
+        abs_quant_texels0 = ushort4(fast::min(abs(texels0), float4(65535.0)));
+        abs_quant_texels1 = ushort4(fast::min(abs(texels1), float4(65535.0)));
+        int max_absolute_value = int(max_wave_texels);
+        int block4x2_max = int(max_subblock_texel);
 
         if (max_absolute_value != 0)
         {
-            active_nonzero = true;
-            msb = spvFindSMSB(max_absolute_value);
-            q0_result = compute_quant_stats_q0(abs_quant_texels0, abs_quant_texels1, msb, block4x2_max);
-            int encode_cost = q0_result.encode_cost_early;
-            scan = scan_clustered8(encode_cost, gl_SubgroupInvocationID);
+            int msb = spvFindSMSB(max_absolute_value);
+            if (msb >= 3)
+            {
+                quality_planes = msb - 2;
+            }
+            int block4x2_shifted = block4x2_max >> quality_planes;
+            plane_code = uint(spvFindSMSB(block4x2_shifted) + 1);
+            num_planes_4x2 = uint(quality_planes) + plane_code;
+
+            uint4 nz0 = select(uint4(0u), uint4(1u), abs_quant_texels0 != ushort4(0)) << uint4(0u, 1u, 2u, 3u);
+            uint4 nz1 = select(uint4(0u), uint4(1u), abs_quant_texels1 != ushort4(0)) << uint4(4u, 5u, 6u, 7u);
+            sig_mask = (nz0.x | nz0.y) | (nz0.z | nz0.w) | (nz1.x | nz1.y) | (nz1.z | nz1.w);
+            sig_count = uint(popcount(sig_mask));
+            active_subblock = true;
         }
     }
 
-    // Aggregate per-block payload allocations across the entire 128-thread workgroup so all threads
-    // hit both barriers uniformly and emit at most one global atomic per threadgroup (16x fewer atomics).
-    uint block_bytes = (active_nonzero && (gl_SubgroupInvocationID & 7u) == 7u) ? uint(scan) : 0u;
-    uint simd_off = simd_prefix_exclusive_sum(block_bytes);
-    uint simd_total = simd_sum(block_bytes);
-    if (gl_SubgroupInvocationID == 0u)
+    uint merged_plane_code = plane_code << ((lane & 7u) * 2u);
+    merged_plane_code |= simd_shuffle_xor(merged_plane_code, ushort(1));
+    merged_plane_code |= simd_shuffle_xor(merged_plane_code, ushort(2));
+    merged_plane_code |= simd_shuffle_xor(merged_plane_code, ushort(4));
+    uint code_word = (uint(quality_planes) << 16u) | (quant_code << 20u) | merged_plane_code;
+
+    uint sg_sub_bit = ((lane & 7u) == 0u && active_subblock) ? (1u << (lane >> 3u)) : 0u;
+    uint sg_ballot4 = sg_sub_bit;
+    sg_ballot4 |= simd_shuffle_xor(sg_ballot4, ushort(8));
+    sg_ballot4 |= simd_shuffle_xor(sg_ballot4, ushort(16));
+
+    uint sg_plane_off = simd_prefix_exclusive_sum(num_planes_4x2);
+    uint sg_sign_off = simd_prefix_exclusive_sum(sig_count);
+
+    if (local_index < 32u)
     {
-        tg_simd_totals[gl_SubgroupID] = simd_total;
+        shared_sign_bank[local_index] = 0u;
+    }
+    if (lane == 0u)
+    {
+        tg_sg_ballot[sg] = sg_ballot4;
+    }
+    if (lane == 31u)
+    {
+        tg_sg_planes[sg] = sg_plane_off + num_planes_4x2;
+        tg_sg_signs[sg] = sg_sign_off + sig_count;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     if (local_index == 0u)
     {
-        uint running = 0u;
-        for (uint s = 0u; s < 4u; s++)
+        uint ballot = tg_sg_ballot[0] | (tg_sg_ballot[1] << 4u) | (tg_sg_ballot[2] << 8u) | (tg_sg_ballot[3] << 12u);
+
+        uint p0 = tg_sg_planes[0];
+        uint p1 = tg_sg_planes[1];
+        uint p2 = tg_sg_planes[2];
+        uint p3 = tg_sg_planes[3];
+        uint total_planes = p0 + p1 + p2 + p3;
+        tg_sg_planes[0] = 0u;
+        tg_sg_planes[1] = p0;
+        tg_sg_planes[2] = p0 + p1;
+        tg_sg_planes[3] = p0 + p1 + p2;
+
+        uint s0 = tg_sg_signs[0];
+        uint s1 = tg_sg_signs[1];
+        uint s2 = tg_sg_signs[2];
+        uint s3 = tg_sg_signs[3];
+        uint total_signs = s0 + s1 + s2 + s3;
+        tg_sg_signs[0] = 0u;
+        tg_sg_signs[1] = s0;
+        tg_sg_signs[2] = s0 + s1;
+        tg_sg_signs[3] = s0 + s1 + s2;
+
+        uint total_subs = uint(popcount(ballot));
+        uint payload_bits = (24u * total_subs) + (8u * total_planes) + total_signs;
+        uint payload_words = (payload_bits + 31u) >> 5u;
+        if (payload_words != 0u)
         {
-            uint v = tg_simd_totals[s];
-            tg_simd_totals[s] = running;
-            running += v;
+            payload_words += 2u;
         }
-        tg_global_base = (running > 0u)
-            ? atomic_fetch_add_explicit((device atomic_uint*)&payload_data.counter, running, memory_order_relaxed)
-            : 0u;
+
+        uint block_index_32x32 = uint((b.block_offset_32x32 + (int(gl_WorkGroupID.y) * b.block_stride_32x32)) + int(gl_WorkGroupID.x));
+        uint global_offset = 0u;
+        bool fits = false;
+        if (payload_words != 0u)
+        {
+            global_offset = atomic_fetch_add_explicit((device atomic_uint*)&summary.total_words, payload_words, memory_order_relaxed);
+            atomic_fetch_add_explicit((device atomic_uint*)&summary.num_non_zero_blocks, 1u, memory_order_relaxed);
+            fits = (payload_words <= regs.max_bitstream_words) && (global_offset <= (regs.max_bitstream_words - payload_words));
+            if (fits)
+            {
+                bitstream_data.data[global_offset + 0u] = (ballot | (payload_words << 16u)) | (regs.sequence_code << 28u);
+                bitstream_data.data[global_offset + 1u] = b.quant_resolution_code | (block_index_32x32 << 8u);
+            }
+        }
+        bitstream_meta.packets[block_index_32x32] = BitstreamPacket{ fits ? global_offset : 0u, fits ? payload_words : 0u };
+
+        tg_ballot = ballot;
+        tg_total_subs = total_subs;
+        tg_total_planes = total_planes;
+        tg_total_signs = total_signs;
+        tg_payload_words = fits ? payload_words : 0u;
+        tg_global_offset = global_offset;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    if (!in_bounds)
+    uint payload_words = tg_payload_words;
+    if (payload_words == 0u)
     {
         return;
     }
 
-    uint block_index = uint((registers.block_offset + (block_index_8x8.y * registers.block_stride)) + block_index_8x8.x);
-    if (max_absolute_value == 0)
+    uint global_offset = tg_global_offset;
+    uint total_subs = tg_total_subs;
+    uint global_planes_base = ((4u * global_offset) + (3u * total_subs)) + 8u;
+
+    if (active_subblock && ((lane & 7u) == 0u))
     {
-        if ((gl_SubgroupInvocationID & 7u) == 0u)
+        uint sub_idx = local_index >> 3u;
+        uint block_header_offset = uint(popcount(tg_ballot & ((1u << sub_idx) - 1u)));
+        bitstream_data_16b.data[((2u * global_offset) + block_header_offset) + 4u] = ushort(code_word);
+        bitstream_data_8b.data[(((4u * global_offset) + (2u * total_subs)) + block_header_offset) + 8u] = uchar(code_word >> 16u);
+    }
+
+    if (num_planes_4x2 != 0u)
+    {
+        uint my_plane_off = global_planes_base + tg_sg_planes[sg] + sg_plane_off;
+        for (int q_1 = int(num_planes_4x2) - 1; q_1 >= 0; q_1--)
         {
-            BlockMeta _500;
-            _500.code_word = 0u;
-            _500.offset = 0u;
-            block_meta.meta[block_index] = _500;
-            block_stats.stats[block_index].num_planes = 0u;
-            QuantStats _521;
-            _521.square_error = half(0.0);
-            _521.payload_cost = ushort(0);
-            block_stats.stats[block_index].errors[0] = _521;
+            ushort4 s0 = ((abs_quant_texels0 >> ushort(q_1)) & ushort4(1u)) << ushort4(0u, 1u, 2u, 3u);
+            ushort4 s1 = ((abs_quant_texels1 >> ushort(q_1)) & ushort4(1u)) << ushort4(4u, 5u, 6u, 7u);
+            uint s = uint((s0.x | s0.y) | (s0.z | s0.w) | (s1.x | s1.y) | (s1.z | s1.w));
+            bitstream_data_8b.data[my_plane_off++] = uchar(s);
         }
-        return;
     }
 
-    uint block_offset_in_simd = simd_shuffle(simd_off, ushort(gl_SubgroupInvocationID | 7u));
-    uint global_offset = tg_global_base + tg_simd_totals[gl_SubgroupID] + block_offset_in_simd;
-    scan -= q0_result.encode_cost_early;
-
-    int quality_planes = q0_result.quality_planes;
-    uint code_word = uint(quality_planes << 16);
-    code_word = insert_bits(code_word, quant_code, uint(20), uint(4));
-    uint plane_code = uint(spvFindSMSB(q0_result.block4x2_shifted) + 1);
-    uint merged_plane_code = plane_code << ((gl_SubgroupInvocationID & 7u) * 2u);
-    merged_plane_code |= spvSubgroupShuffleXor(merged_plane_code, 1u);
-    merged_plane_code |= spvSubgroupShuffleXor(merged_plane_code, 2u);
-    merged_plane_code |= spvSubgroupShuffleXor(merged_plane_code, 4u);
-    code_word |= merged_plane_code;
-
-    if ((gl_SubgroupInvocationID & 7u) == 0u)
+    if (sig_count != 0u)
     {
-        BlockMeta _615;
-        _615.code_word = code_word;
-        _615.offset = global_offset;
-        block_meta.meta[block_index] = _615;
-        block_stats.stats[block_index].num_planes = uint(msb + 1);
-        QuantStats _629;
-        _629.square_error = half(0.0);
-        _629.payload_cost = ushort(short(q0_result.encode_cost_late_bits));
-        block_stats.stats[block_index].errors[0] = _629;
-    }
-
-    int b42_msb = spvFindSMSB(block4x2_max);
-    float full_zero_err = (dot(abs_v0, abs_v0) + dot(abs_v1, abs_v1)) * err_scale;
-    int q_mask = ~1;
-    int half_step = 1;
-    for (int q = 1; q <= msb; q++)
-    {
-        int4 f0 = abs_quant_texels0 & q_mask;
-        int4 f1 = abs_quant_texels1 & q_mask;
-        bool4 nz0 = f0 != int4(0);
-        bool4 nz1 = f1 != int4(0);
-        int4 sig_v = select(int4(0), int4(1), nz0) + select(int4(0), int4(1), nz1);
-        uint sig = uint((sig_v.x + sig_v.y) + (sig_v.z + sig_v.w));
-        float4 rec0 = float4(select(int4(0), f0 | half_step, nz0));
-        float4 rec1 = float4(select(int4(0), f1 | half_step, nz1));
-        float4 d0 = abs_v0 - rec0;
-        float4 d1 = abs_v1 - rec1;
-        float sq_err = (dot(d0, d0) + dot(d1, d1)) * err_scale;
-        int planes = max(max((msb - q) - 2, 0), (b42_msb - q) + 1);
-        uint packed_sum = clustered8_sum((uint(planes) << 8u) | sig);
-        float square_error = clustered8_sum(sq_err);
-        if ((gl_SubgroupInvocationID & 7u) == 0u)
+        uint packed_signs = 0u;
+        if (sig_mask == 0xFFu)
         {
-            QuantStats _672;
-            _672.square_error = half(fast::min(square_error, 60000.0));
-            _672.payload_cost = ushort(short((8 * int(packed_sum >> 8u)) + int(packed_sum & 255u)));
-            block_stats.stats[block_index].errors[q] = _672;
+            packed_signs = sign_byte;
         }
-        q_mask <<= 1;
-        half_step <<= 1;
-    }
-
-    float square_error_1 = clustered8_sum(full_zero_err);
-    if ((gl_SubgroupInvocationID & 7u) == 0u)
-    {
-        QuantStats _706;
-        _706.square_error = half(fast::min(60000.0, square_error_1));
-        _706.payload_cost = ushort(0);
-        block_stats.stats[block_index].errors[msb + 1] = _706;
-    }
-
-    uint byte_offset = uint(scan) + global_offset;
-    bool need_sign = (q0_result.block4x2_shifted != 0) || (quality_planes != 0);
-    if (need_sign)
-    {
-        payload_data.data[byte_offset++] = uchar(sign_byte);
-        int plane_iterations = quality_planes + int(plane_code);
-        int q_1 = plane_iterations - 1;
-        do
+        else
         {
-            uint4 s0 = uint4((uint4(abs_quant_texels0) >> uint(q_1)) & uint4(1u)) << uint4(0u, 1u, 2u, 3u);
-            uint4 s1 = uint4((uint4(abs_quant_texels1) >> uint(q_1)) & uint4(1u)) << uint4(4u, 5u, 6u, 7u);
-            uint s = ((((((s0.x | s0.y) | s0.z) | s0.w) | s1.x) | s1.y) | s1.z) | s1.w;
-            payload_data.data[byte_offset++] = uchar(s);
-            q_1--;
-        } while (q_1 >= 0);
+            uint m = sig_mask;
+            uint out_b = 0u;
+            while (m != 0u)
+            {
+                uint bit = ctz(m);
+                m &= (m - 1u);
+                packed_signs |= ((sign_byte >> bit) & 1u) << out_b;
+                out_b++;
+            }
+        }
+        uint my_sign_off = tg_sg_signs[sg] + sg_sign_off;
+        uint word_idx = my_sign_off >> 5u;
+        uint bit_off = my_sign_off & 31u;
+        uint lo_word = packed_signs << bit_off;
+        if (lo_word != 0u)
+        {
+            atomic_fetch_or_explicit((threadgroup atomic_uint*)&shared_sign_bank[word_idx], lo_word, memory_order_relaxed);
+        }
+        if ((bit_off + sig_count) > 32u)
+        {
+            uint hi_word = packed_signs >> (32u - bit_off);
+            if (hi_word != 0u)
+            {
+                atomic_fetch_or_explicit((threadgroup atomic_uint*)&shared_sign_bank[word_idx + 1u], hi_word, memory_order_relaxed);
+            }
+        }
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint total_sign_bytes = (tg_total_signs + 7u) >> 3u;
+    uint global_sign_offset = global_planes_base + tg_total_planes;
+    if (local_index < total_sign_bytes)
+    {
+        uint sw = shared_sign_bank[local_index >> 2u];
+        bitstream_data_8b.data[global_sign_offset + local_index] = uchar(sw >> ((local_index & 3u) * 8u));
+    }
+
+    uint tail_start = global_sign_offset + total_sign_bytes;
+    uint end_bytes = 4u * (global_offset + payload_words);
+    if (local_index < (end_bytes - tail_start))
+    {
+        bitstream_data_8b.data[tail_start + local_index] = uchar(0u);
     }
 }
 
@@ -3441,13 +4031,15 @@ kernel void pyrowave_clear_scratch(
     device uint* payload_data [[buffer(0)]],
     device uint* bucket_buffer [[buffer(1)]],
     device uint* quant_buffer [[buffer(2)]],
-    device uint* bitstream [[buffer(3)]],
-    constant ClearRegisters& regs [[buffer(4)]],
+    device uint* summary_buffer [[buffer(3)]],
+    device uint* bitstream [[buffer(4)]],
+    constant ClearRegisters& regs [[buffer(5)]],
     uint gid [[thread_position_in_grid]])
 {
     if (gid < 2u)
     {
         payload_data[gid] = 0u;
+        summary_buffer[gid] = 0u;
         bitstream[gid] = 0u;
     }
     if (gid < regs.bucket_header_words)
@@ -3457,285 +4049,6 @@ kernel void pyrowave_clear_scratch(
     if (gid < regs.quant_words)
     {
         quant_buffer[gid] = 0u;
-    }
-}
-
-)PYROWAVE_MSL";
-
-// NOTE: Custom Apple Silicon optimizations applied below (28-bit frame_gen tag in RDOperation.quant and uniform quad_sum + simd_shuffle_xor reductions); preserve across transpile.sh runs.
-static const char analyze_rate_control_msl_source[] = R"PYROWAVE_MSL(
-#pragma clang diagnostic ignored "-Wunused-variable"
-#pragma clang diagnostic ignored "-Wmissing-prototypes"
-#pragma clang diagnostic ignored "-Wmissing-braces"
-
-#include <metal_stdlib>
-#include <simd/simd.h>
-#include <metal_atomic>
-
-using namespace metal;
-
-template<typename T, size_t Num>
-struct spvUnsafeArray
-{
-    T elements[Num ? Num : 1];
-    
-    thread T& operator [] (size_t pos) thread
-    {
-        return elements[pos];
-    }
-    constexpr const thread T& operator [] (size_t pos) const thread
-    {
-        return elements[pos];
-    }
-    
-    device T& operator [] (size_t pos) device
-    {
-        return elements[pos];
-    }
-    constexpr const device T& operator [] (size_t pos) const device
-    {
-        return elements[pos];
-    }
-    
-    constexpr const constant T& operator [] (size_t pos) const constant
-    {
-        return elements[pos];
-    }
-    
-    threadgroup T& operator [] (size_t pos) threadgroup
-    {
-        return elements[pos];
-    }
-    constexpr const threadgroup T& operator [] (size_t pos) const threadgroup
-    {
-        return elements[pos];
-    }
-};
-
-template<typename T>
-inline T spvSubgroupShuffleXor(T value, ushort mask)
-{
-    return simd_shuffle_xor(value, mask);
-}
-
-template<>
-inline bool spvSubgroupShuffleXor(bool value, ushort mask)
-{
-    return !!simd_shuffle_xor((ushort)value, mask);
-}
-
-template<uint N>
-inline vec<bool, N> spvSubgroupShuffleXor(vec<bool, N> value, ushort mask)
-{
-    return (vec<bool, N>)simd_shuffle_xor((vec<ushort, N>)value, mask);
-}
-
-template<typename T>
-inline T spvSubgroupShuffleUp(T value, ushort delta)
-{
-    return simd_shuffle_up(value, delta);
-}
-
-template<>
-inline bool spvSubgroupShuffleUp(bool value, ushort delta)
-{
-    return !!simd_shuffle_up((ushort)value, delta);
-}
-
-template<uint N>
-inline vec<bool, N> spvSubgroupShuffleUp(vec<bool, N> value, ushort delta)
-{
-    return (vec<bool, N>)simd_shuffle_up((vec<ushort, N>)value, delta);
-}
-
-struct RDOperation
-{
-    int quant;
-    uint block_offset_saving;
-};
-
-struct Buckets
-{
-    uint count;
-    uint consumed_payload;
-    char _m2_pad[56];
-    uint total_savings_per_bucket[2048];
-    RDOperation rdo_operations[1];
-};
-
-struct Registers
-{
-    int2 resolution;
-    int2 resolution_8x8_blocks;
-    int block_offset_8x8;
-    int block_stride_8x8;
-    int block_offset_32x32;
-    int block_stride_32x32;
-    uint total_wg_count;
-    uint num_blocks_aligned;
-    uint block_index_shamt;
-    uint frame_gen;
-};
-
-struct RDOperation_1
-{
-    int quant;
-    uint block_offset_saving;
-};
-
-struct QuantStats
-{
-    half square_error;
-    ushort payload_cost;
-};
-
-struct BlockStats
-{
-    uint num_planes;
-    QuantStats errors[15];
-};
-
-struct SSBOBlockStats
-{
-    BlockStats stats[1];
-};
-
-struct QuantStats_1
-{
-    half square_error;
-    ushort payload_cost;
-};
-
-static inline __attribute__((always_inline))
-uint distortion_to_bucket_index(thread const float& d, thread const float& cost, thread const float& d_base, thread const float& cost_base)
-{
-    if (cost == cost_base)
-    {
-        return 0u;
-    }
-    float index = 60.0 + (2.0 * log2(fast::max(d - d_base, 0.0) / (cost_base - cost)));
-    return uint(fast::max(index + 0.5, 0.0));
-}
-
-static inline __attribute__((always_inline))
-uint inclusive_max_clustered16(thread uint& v, thread uint& gl_SubgroupInvocationID)
-{
-    v = min(v, (112u + gl_SubgroupInvocationID));
-    for (uint i = 1u; i < 16u; i *= 2u)
-    {
-        uint up = spvSubgroupShuffleUp(v, i) + i;
-        v = max(v, ((gl_SubgroupInvocationID >= i) ? up : 0u));
-    }
-    return v;
-}
-
-static inline __attribute__((always_inline))
-void emit_rdo_operations(thread uint& gl_SubgroupInvocationID, threadgroup spvUnsafeArray<uint, 16>& shared_rate_cost, threadgroup spvUnsafeArray<float, 16>& shared_distortion, device Buckets& buckets, thread uint3& gl_WorkGroupID, constant Registers& registers)
-{
-    float cost;
-    float distortion;
-    if (gl_SubgroupInvocationID < 16u)
-    {
-        cost = float(shared_rate_cost[gl_SubgroupInvocationID]);
-        distortion = shared_distortion[gl_SubgroupInvocationID];
-    }
-    else
-    {
-        cost = float(shared_rate_cost[0]);
-        distortion = 1000000015047466219876688855040.0;
-    }
-    float param = distortion;
-    float param_1 = cost;
-    float param_2 = shared_distortion[0];
-    float param_3 = float(shared_rate_cost[0]);
-    uint bucket_index = distortion_to_bucket_index(param, param_1, param_2, param_3);
-    if (gl_SubgroupInvocationID == 0u)
-    {
-        bucket_index = 0u;
-    }
-    uint param_4 = bucket_index;
-    uint _138 = inclusive_max_clustered16(param_4, gl_SubgroupInvocationID);
-    uint inclusive_bucket_index = _138;
-    if (gl_SubgroupInvocationID == 0u)
-    {
-        uint unquantized_cost = shared_rate_cost[0];
-        uint _157 = atomic_fetch_add_explicit((device atomic_uint*)&buckets.consumed_payload, unquantized_cost, memory_order_relaxed);
-    }
-    else
-    {
-        if (gl_SubgroupInvocationID < 16u)
-        {
-            uint saving = shared_rate_cost[gl_SubgroupInvocationID - 1u] - shared_rate_cost[gl_SubgroupInvocationID];
-            if (saving != 0u)
-            {
-                int2 block32x32_index = int2(gl_WorkGroupID.xy);
-                int block_index = (registers.block_offset_32x32 + (block32x32_index.y * registers.block_stride_32x32)) + block32x32_index.x;
-                uint subdivision = uint(block_index >> int(registers.block_index_shamt));
-                uint _220 = atomic_fetch_add_explicit((device atomic_uint*)&buckets.total_savings_per_bucket[(inclusive_bucket_index * 16u) + subdivision], saving, memory_order_relaxed);
-                RDOperation _242;
-                _242.quant = int((registers.frame_gen << 4u) | gl_SubgroupInvocationID);
-                _242.block_offset_saving = uint(block_index) | (saving << uint(16));
-                buckets.rdo_operations[uint(block_index) + (inclusive_bucket_index * registers.num_blocks_aligned)] = _242;
-            }
-        }
-    }
-}
-
-kernel void pyrowave_analyze_rate_control(device Buckets& buckets [[buffer(0)]], constant Registers& registers [[buffer(1)]], device SSBOBlockStats& block_stats [[buffer(2)]], uint gl_SubgroupInvocationID [[thread_index_in_simdgroup]], uint3 gl_WorkGroupID [[threadgroup_position_in_grid]], uint gl_SubgroupSize [[threads_per_simdgroup]], uint gl_SubgroupID [[simdgroup_index_in_threadgroup]])
-{
-    threadgroup spvUnsafeArray<uint, 16> shared_rate_cost;
-    threadgroup spvUnsafeArray<float, 16> shared_distortion;
-    threadgroup spvUnsafeArray<uint, 4> shared_tmp;
-    uint index = gl_SubgroupInvocationID + (gl_SubgroupSize * gl_SubgroupID);
-    int2 block32x32_index = int2(gl_WorkGroupID.xy);
-    int2 local_block_index = int2(int(extract_bits(index, uint(0), uint(2))), int(extract_bits(index, uint(2), uint(2))));
-    int2 block8x8_index = (int2(4) * block32x32_index) + local_block_index;
-    bool block8x8_in_range = all(block8x8_index < registers.resolution_8x8_blocks);
-    int block_index_8x8 = (registers.block_offset_8x8 + (registers.block_stride_8x8 * block8x8_index.y)) + block8x8_index.x;
-    uint num_active_planes;
-    if (block8x8_in_range)
-    {
-        num_active_planes = block_stats.stats[block_index_8x8].num_planes;
-    }
-    uint bit_index = index >> uint(4);
-    for (uint i = bit_index; i < 16u; i += 4u)
-    {
-        float dist = 0.0;
-        uint cost = 0u;
-        if (block8x8_in_range)
-        {
-            uint _330 = min(i, num_active_planes);
-            QuantStats_1 _334;
-            _334.square_error = block_stats.stats[block_index_8x8].errors[_330].square_error;
-            _334.payload_cost = block_stats.stats[block_index_8x8].errors[_330].payload_cost;
-            QuantStats_1 stats = _334;
-            dist = float(stats.square_error);
-            cost = uint(stats.payload_cost);
-        }
-        if (cost != 0u)
-        {
-            cost += 24u;
-        }
-        cost = quad_sum(cost);
-        cost += simd_shuffle_xor(cost, ushort(4));
-        cost += simd_shuffle_xor(cost, ushort(8));
-        dist = quad_sum(dist);
-        dist += simd_shuffle_xor(dist, ushort(4));
-        dist += simd_shuffle_xor(dist, ushort(8));
-        if ((index & 15u) == 0u)
-        {
-            if (cost != 0u)
-            {
-                cost += 64u;
-            }
-            shared_rate_cost[i] = (cost + 31u) >> uint(5);
-            shared_distortion[i] = dist;
-        }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (gl_SubgroupID == 0u)
-    {
-        emit_rdo_operations(gl_SubgroupInvocationID, shared_rate_cost, shared_distortion, buckets, gl_WorkGroupID, registers);
     }
 }
 
@@ -3791,7 +4104,10 @@ struct spvUnsafeArray
 
 struct Buckets
 {
-    char _m0_pad[64];
+    uint count;
+    uint consumed_payload;
+    uint _m1_pad[6];
+    uint consumed_subdiv[8];
     uint4 total_savings_per_bucket[512];
 };
 
@@ -3817,6 +4133,12 @@ kernel void pyrowave_analyze_rate_control_finalize(device Buckets& buckets [[buf
         if (simd_lane < 16u)
         {
             simd_totals[simd_lane] = p;
+        }
+        uint c = (simd_lane < 8u) ? buckets.consumed_subdiv[simd_lane] : 0u;
+        uint total_consumed = simd_sum(c);
+        if (simd_lane == 0u)
+        {
+            buckets.consumed_payload = total_consumed;
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -4210,15 +4532,28 @@ struct BitstreamPayload8Bit
 
 struct Registers
 {
-    int2 resolution;
+    uint sequence_code;
+    uint num_bands;
+};
+
+struct BandPackingDesc
+{
+    uint tg_start;
+    uint tg_end;
+    uint wg_x;
+    uint quant_resolution_code;
     int2 resolution_32x32_blocks;
     int2 resolution_8x8_blocks;
-    uint quant_resolution_code;
-    uint sequence_code;
     int block_offset_32x32;
     int block_stride_32x32;
     int block_offset_8x8;
     int block_stride_8x8;
+};
+
+struct BitstreamSummary
+{
+    uint total_words;
+    uint num_non_zero_blocks;
 };
 
 struct RateControlQuant
@@ -4243,16 +4578,10 @@ struct SSBOMeta
     BlockMeta_1 meta[1];
 };
 
-struct QuantStats
-{
-    half square_error;
-    ushort payload_cost;
-};
-
 struct BlockStats
 {
-    uint num_planes;
-    QuantStats errors[15];
+    ushort num_planes;
+    ushort payload_cost[15];
 };
 
 struct SSBOBlockStats
@@ -4366,6 +4695,22 @@ uint copy_bytes(thread uint& output_offset, thread uint& input_offset, thread ui
 static inline __attribute__((always_inline))
 void append_sign_plane(thread const uint& bank, thread uint& local_sign_offset, thread const uint& sign_mask, thread uint& significant_mask, thread uint& pending_sign_write, threadgroup spvUnsafeArray<spvUnsafeArray<uint, 32>, 4>& shared_sign_bank)
 {
+    if (significant_mask == 0xFFu)
+    {
+        uint out_bit = local_sign_offset & 31u;
+        uint mask8 = sign_mask & 0xFFu;
+        pending_sign_write |= mask8 << out_bit;
+        if (out_bit >= 24u)
+        {
+            if (pending_sign_write != 0u)
+            {
+                atomic_fetch_or_explicit((threadgroup atomic_uint*)&shared_sign_bank[bank][local_sign_offset / 32u], pending_sign_write, memory_order_relaxed);
+            }
+            pending_sign_write = (out_bit > 24u) ? (mask8 >> (32u - out_bit)) : 0u;
+        }
+        local_sign_offset += 8u;
+        return;
+    }
     while (significant_mask != 0u)
     {
         uint bit = ctz(significant_mask);
@@ -4394,28 +4739,44 @@ void flush_sign_plane(thread const uint& bank, thread const uint& local_sign_off
     }
 }
 
-kernel void pyrowave_block_packing(device Payloads& payload_data [[buffer(0)]], device void* spvBufferAliasSet0Binding0 [[buffer(1)]], constant Registers& registers [[buffer(2)]], device RateControlQuant& quant_data [[buffer(3)]], device SSBOMeta& block_meta [[buffer(4)]], device SSBOBlockStats& block_stats [[buffer(5)]], device BitstreamMeta& bitstream_meta [[buffer(6)]], uint gl_SubgroupInvocationID [[thread_index_in_simdgroup]], uint gl_SubgroupSize [[threads_per_simdgroup]], uint gl_SubgroupID [[simdgroup_index_in_threadgroup]], uint3 gl_WorkGroupID [[threadgroup_position_in_grid]])
+kernel void pyrowave_block_packing(device Payloads& payload_data [[buffer(0)]], device void* spvBufferAliasSet0Binding0 [[buffer(1)]], constant Registers& registers [[buffer(2)]], device RateControlQuant& quant_data [[buffer(3)]], device SSBOMeta& block_meta [[buffer(4)]], device SSBOBlockStats& block_stats [[buffer(5)]], device BitstreamMeta& bitstream_meta [[buffer(6)]], constant BandPackingDesc* bands [[buffer(7)]], device BitstreamSummary& summary [[buffer(8)]], uint gl_SubgroupInvocationID [[thread_index_in_simdgroup]], uint gl_SubgroupSize [[threads_per_simdgroup]], uint gl_SubgroupID [[simdgroup_index_in_threadgroup]], uint3 gl_WorkGroupID [[threadgroup_position_in_grid]])
 {
     device auto& bitstream_data_8b = *(device BitstreamPayload8Bit*)spvBufferAliasSet0Binding0;
     device auto& bitstream_data = *(device BitstreamPayload*)spvBufferAliasSet0Binding0;
     device auto& bitstream_data_16b = *(device BitstreamPayload16Bit*)spvBufferAliasSet0Binding0;
     threadgroup spvUnsafeArray<spvUnsafeArray<uint, 32>, 4> shared_sign_bank;
     threadgroup uint tg_block_words[4];
+
+    uint tg = gl_WorkGroupID.x;
+    uint lo = 0u;
+    uint hi = registers.num_bands;
+    while (lo + 1u < hi)
+    {
+        uint mid = (lo + hi) >> 1u;
+        if (tg < bands[mid].tg_start)
+            hi = mid;
+        else
+            lo = mid;
+    }
+    constant BandPackingDesc& band = bands[lo];
+    uint local_tg = tg - band.tg_start;
+    int2 local_wg = int2(int(local_tg % band.wg_x), int(local_tg / band.wg_x));
+
     uint pending_sign_write = 0u;
     uint index = gl_SubgroupInvocationID + (gl_SubgroupSize * gl_SubgroupID);
     uint linear_block_32x32_index = index >> uint(4);
-    int2 block32x32_index = int2(2) * int2(gl_WorkGroupID.xy);
+    int2 block32x32_index = int2(2) * local_wg;
     block32x32_index.x += int(extract_bits(index, uint(4), uint(1)));
     block32x32_index.y += int(extract_bits(index, uint(5), uint(1)));
     int2 local_block_index = int2(int(extract_bits(index, uint(0), uint(2))), int(extract_bits(index, uint(2), uint(2))));
     int2 block8x8_index = (int2(4) * block32x32_index) + local_block_index;
-    bool in_range_8x8 = all(block8x8_index < registers.resolution_8x8_blocks);
-    bool in_range_32x32 = all(block32x32_index < registers.resolution_32x32_blocks);
+    bool in_range_8x8 = all(block8x8_index < band.resolution_8x8_blocks);
+    bool in_range_32x32 = all(block32x32_index < band.resolution_32x32_blocks);
     uint num_bits_for_q = 0u;
     int quant;
     if (in_range_32x32)
     {
-        int block_index = (registers.block_offset_32x32 + (registers.block_stride_32x32 * block32x32_index.y)) + block32x32_index.x;
+        int block_index = (band.block_offset_32x32 + (band.block_stride_32x32 * block32x32_index.y)) + block32x32_index.x;
         quant = quant_data.data[block_index];
     }
     else
@@ -4425,13 +4786,13 @@ kernel void pyrowave_block_packing(device Payloads& payload_data [[buffer(0)]], 
     BlockMeta meta;
     if (in_range_8x8)
     {
-        int block_index_1 = (registers.block_offset_8x8 + (registers.block_stride_8x8 * block8x8_index.y)) + block8x8_index.x;
+        int block_index_1 = (band.block_offset_8x8 + (band.block_stride_8x8 * block8x8_index.y)) + block8x8_index.x;
         BlockMeta _449;
         _449.code_word = block_meta.meta[block_index_1].code_word;
         _449.offset = block_meta.meta[block_index_1].offset;
         meta = _449;
-        uint num_planes = block_stats.stats[block_index_1].num_planes;
-        num_bits_for_q = uint(block_stats.stats[block_index_1].errors[min(num_planes, uint(quant))].payload_cost);
+        uint num_planes = uint(block_stats.stats[block_index_1].num_planes);
+        num_bits_for_q = uint(block_stats.stats[block_index_1].payload_cost[min(num_planes, uint(quant))]);
     }
     else
     {
@@ -4471,16 +4832,8 @@ kernel void pyrowave_block_packing(device Payloads& payload_data [[buffer(0)]], 
     {
         required_bits_with_meta += 24u;
     }
-    bool _546 = all(block32x32_index < registers.resolution_32x32_blocks);
-    bool _552;
-    if (_546)
-    {
-        _552 = (index & 15u) == 15u;
-    }
-    else
-    {
-        _552 = _546;
-    }
+    bool _546 = in_range_32x32;
+    bool _552 = _546 && ((index & 15u) == 15u);
     bool writes_header = _552;
     uint payload_total_bits = clustered16_sum(required_bits_with_meta);
     uint payload_total_words = (payload_total_bits + 31u) / 32u;
@@ -4505,9 +4858,13 @@ kernel void pyrowave_block_packing(device Payloads& payload_data [[buffer(0)]], 
         uint w2 = tg_block_words[2];
         uint w3 = tg_block_words[3];
         uint tg_total = ((w0 + w1) + w2) + w3;
-        uint base = (tg_total != 0u)
-            ? atomic_fetch_add_explicit((device atomic_uint*)&payload_data.bitstream_payload_counter, tg_total, memory_order_relaxed)
-            : 0u;
+        uint base = 0u;
+        if (tg_total != 0u)
+        {
+            uint tg_nz = uint(w0 != 0u) + uint(w1 != 0u) + uint(w2 != 0u) + uint(w3 != 0u);
+            base = atomic_fetch_add_explicit((device atomic_uint*)&summary.total_words, tg_total, memory_order_relaxed);
+            atomic_fetch_add_explicit((device atomic_uint*)&summary.num_non_zero_blocks, tg_nz, memory_order_relaxed);
+        }
         tg_block_words[0] = base;
         tg_block_words[1] = base + w0;
         tg_block_words[2] = base + w0 + w1;
@@ -4518,11 +4875,11 @@ kernel void pyrowave_block_packing(device Payloads& payload_data [[buffer(0)]], 
     uint global_payload_offset = (payload_total_words != 0u) ? tg_block_words[linear_block_32x32_index] : 0u;
     if (writes_header)
     {
-        uint block_index_2 = uint((registers.block_offset_32x32 + (block32x32_index.y * registers.block_stride_32x32)) + block32x32_index.x);
+        uint block_index_2 = uint((band.block_offset_32x32 + (block32x32_index.y * band.block_stride_32x32)) + block32x32_index.x);
         if (payload_total_words != 0u)
         {
             bitstream_data.data[global_payload_offset + 0u] = (local_ballot | (payload_total_words << uint(16))) | (registers.sequence_code << uint(28));
-            uint param_3 = registers.quant_resolution_code;
+            uint param_3 = band.quant_resolution_code;
             int param_4 = quant;
             uint _624 = modify_quant_code(param_3, param_4);
             bitstream_data.data[global_payload_offset + 1u] = _624 | (block_index_2 << uint(8));
@@ -4557,9 +4914,9 @@ kernel void pyrowave_block_packing(device Payloads& payload_data [[buffer(0)]], 
             {
                 in_planes++;
             }
-            uint sign_plane = uint(payload_data.data[input_offset]);
             if (out_planes != 0u)
             {
+                uint sign_plane = uint(payload_data.data[input_offset]);
                 uint param_7 = output_offset;
                 uint param_8 = input_offset + 1u;
                 uint param_9 = out_planes;

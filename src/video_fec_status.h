@@ -123,6 +123,8 @@ namespace stream::pacing {
     fec_block_t block;
     /// True on the first unrecoverable block observed for `frame` within the window.
     bool first_unrecoverable_for_frame {false};
+    bool unprotected_detail {false};
+    std::uint16_t lost_data {0};
   };
 
   /// Validates reports against the frames actually sent and counts each frame's
@@ -167,14 +169,16 @@ namespace stream::pacing {
 
       // These best-effort reports infer recovery, not a successful decode.
       const std::uint32_t received = std::uint32_t(status->received_data) + status->received_parity;
+      const bool unprotected_detail = (status->percentage == 0 && status->block > 0);
+      const std::uint16_t lost_data = static_cast<std::uint16_t>(status->data - status->received_data);
       if (received < status->data) {
         const bool first_unrecoverable = !std::exchange(entry->unrecoverable_reported, true);
-        return fec_report_t {status->frame, fec_block_t::unrecoverable_block(), first_unrecoverable};
+        return fec_report_t {status->frame, fec_block_t::unrecoverable_block(), first_unrecoverable, unprotected_detail, lost_data};
       }
       if (status->received_data < status->data) {
-        return fec_report_t {status->frame, fec_block_t::recovered_block(std::uint16_t(status->data - status->received_data), status->data), false};
+        return fec_report_t {status->frame, fec_block_t::recovered_block(lost_data, status->data), false, unprotected_detail, lost_data};
       }
-      return fec_report_t {status->frame, fec_block_t::clean_block(), false};
+      return fec_report_t {status->frame, fec_block_t::clean_block(), false, unprotected_detail, 0};
     }
 
     std::uint64_t reports() const {

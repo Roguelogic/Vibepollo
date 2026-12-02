@@ -250,6 +250,19 @@ pyrowave_encoder_get_unordered_record_frame_view(pyrowave_encoder encoder,
                                                  const void **payload_out,
                                                  size_t *payload_size_out);
 
+typedef void (*pyrowave_buffer_release_cb)(void *owner);
+
+// Returns a zero-copy leased pointer containing the 8-byte sequence header immediately
+// followed by the GPU-packed unordered record payload. The caller must invoke
+// release_cb(owner) when finished reading the buffer; encoder destruction does not
+// invalidate outstanding leases.
+PYROWAVE_PUBLIC_API pyrowave_result
+pyrowave_encoder_acquire_unordered_record_frame(pyrowave_encoder encoder,
+                                                const void **frame_data_out,
+                                                size_t *frame_size_out,
+                                                void **owner_out,
+                                                pyrowave_buffer_release_cb *release_cb_out);
+
 PYROWAVE_PUBLIC_API pyrowave_result
 pyrowave_encoder_get_num_active_blocks(pyrowave_encoder encoder, int bands, size_t *num_active_blocks);
 

@@ -73,6 +73,6 @@ namespace platf {
   };
 
   namespace macos {
-    bool configure_pyrowave_display(display_t &disp, int width, int height, OSType pixel_format, bool hdr);
+    bool configure_pyrowave_display(display_t &disp, int width, int height, OSType pixel_format, bool hdr, bool rec709_sdr = false);
   }
 }  // namespace platf

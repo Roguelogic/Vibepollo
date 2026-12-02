@@ -31,8 +31,9 @@ namespace PyroWave
 constexpr uint32_t DequantThreadgroupSize = 128;
 constexpr uint32_t IdwtThreadgroupSize = 64;
 constexpr uint32_t DwtThreadgroupSize = 64;
-constexpr uint32_t DwtCbCrThreadgroupSize = 128;
+constexpr uint32_t DwtCbCrThreadgroupSize = 64;
 constexpr uint32_t QuantThreadgroupSize = 128;
+constexpr uint32_t QuantPackQ0ThreadgroupSize = 128;
 constexpr uint32_t ClearScratchThreadgroupSize = 256;
 constexpr uint32_t AnalyzeThreadgroupSize = 64;
 constexpr uint32_t AnalyzeFinalizeThreadgroupSize = 512;
@@ -168,13 +169,19 @@ id<MTLBlitCommandEncoder> begin_blit_pass(id<MTLCommandBuffer> cmd, TimestampBat
 // shared verbatim.
 struct WaveletPyramid
 {
-	// 2D array, NumFrequencyBandsPerLevel * NumComponents layers, DecompositionLevels mips.
+	// 2D array, NumFrequencyBandsPerLevel * NumComponents layers (or 4 layers for
+	// Chroma420 mip 0), DecompositionLevels mips (mip 0 only for Chroma420).
 	id<MTLTexture> texture;
+	// For Chroma420, mips 1..DecompositionLevels-1 live in a separate 12-slice texture.
+	id<MTLTexture> coarse_texture;
 	// 4 layer array views, one per component and level. Written as an image and
 	// sampled as an array.
 	id<MTLTexture> component_layer_views[NumComponents][DecompositionLevels];
 	// Single layer 2D views of band 0 (LL).
 	id<MTLTexture> component_ll_views[NumComponents][DecompositionLevels];
+	// All components at one level (12 slices for Chroma444 or Chroma420 levels 1..4;
+	// 4 slices for Chroma420 level 0).
+	id<MTLTexture> level_layer_views[DecompositionLevels];
 
 	bool init(pyrowave_device device, const BlockLayout &layout);
 
@@ -194,12 +201,13 @@ struct pyrowave_device_opaque
 	id<MTLComputePipelineState> idwt_pipeline[2];
 
 	// Encode. Compiled on demand by the first pyrowave_encoder_create(), so that
-	// decode-only users do not pay for six extra shader compiles.
+	// decode-only users do not pay for extra shader compiles.
 	id<MTLComputePipelineState> clear_scratch_pipeline;
 	id<MTLComputePipelineState> dwt_pipeline[2];
+	id<MTLComputePipelineState> dwt_batched_pipeline;
 	id<MTLComputePipelineState> dwt_cbcr_pipeline;
-	id<MTLComputePipelineState> quant_pipeline;
-	id<MTLComputePipelineState> analyze_pipeline;
+	id<MTLComputePipelineState> quant_analyze_pipeline;
+	id<MTLComputePipelineState> quant_pack_q0_pipeline;
 	id<MTLComputePipelineState> analyze_finalize_pipeline;
 	id<MTLComputePipelineState> resolve_pipeline;
 	id<MTLComputePipelineState> block_packing_pipeline;

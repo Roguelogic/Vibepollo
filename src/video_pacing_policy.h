@@ -246,11 +246,52 @@ namespace stream::pacing {
       };
     }
 
+    burst_guard_plan_t plan_pyrowave_frame(
+      std::size_t frame_wire_packets,
+      int bitrate_kbps,
+      int framerate,
+      std::size_t payload_bytes,
+      std::size_t wire_bytes,
+      std::uint64_t link_ceiling_bps,
+      time_point now
+    ) {
+      (void) frame_wire_packets;
+      (void) framerate;
+      const auto denom_payload = std::max<std::size_t>(payload_bytes, 1);
+      const auto denom_wire = std::max<std::size_t>(wire_bytes, 1);
+      wire_bytes_ = denom_wire;
+      const auto stream_demand_bps = std::uint64_t(std::max(bitrate_kbps, 0)) * 1100ULL * denom_wire / denom_payload;
+      floor_bps_ = std::max<std::uint64_t>(250'000'000ULL, stream_demand_bps);
+      if (link_ceiling_bps > 0) {
+        floor_bps_ = std::min(floor_bps_, link_ceiling_bps);
+      }
+      ceiling_bps_ = link_ceiling_bps > 0 ?
+                       std::max(link_ceiling_bps, floor_bps_) :
+                       std::max<std::uint64_t>(800'000'000ULL, floor_bps_ * 2);
+      if (!initialized_) {
+        initialized_ = true;
+        current_bps_ = link_ceiling_bps >= 800'000'000ULL ?
+                         ceiling_bps_ :
+                         std::clamp<std::uint64_t>(450'000'000ULL, floor_bps_, ceiling_bps_);
+        last_change_at_ = now;
+      } else {
+        current_bps_ = std::clamp(current_bps_, floor_bps_, ceiling_bps_);
+      }
+      ++clean_guarded_frames_;
+      last_guarded_frame_at_ = now;
+      return burst_guard_plan_t {
+        current_bps_,
+        compute_batch_packets(current_bps_, denom_wire),
+      };
+    }
+
     burst_guard_event_t on_fec_block(
       time_point now,
       std::uint32_t frame,
       std::uint32_t last_sent,
-      const fec_block_t &block
+      const fec_block_t &block,
+      bool gentle_unprotected_detail = false,
+      std::uint16_t lost_data = 0
     ) {
       if (!initialized_ || std::uint32_t(last_sent - frame) >= 512) {
         return {};
@@ -265,14 +306,20 @@ namespace stream::pacing {
 
       if (block.kind == fec_block_t::kind_e::unrecoverable) {
         const auto old_bps = current_bps_;
-        const auto next_bps = std::max(floor_bps_, current_bps_ / 2);
-        if (last_severe_at_ && (now - *last_severe_at_) <= std::chrono::seconds {30}) {
-          severe_hold_ = std::min(severe_hold_ * 2, severe_hold_max);
+        (void) lost_data;
+        const bool gentle = gentle_unprotected_detail;
+        const auto next_bps = std::max(floor_bps_, gentle ? (current_bps_ * 3 / 4) : (current_bps_ / 2));
+        if (gentle) {
+          extend_hold(now + recovered_hold);
         } else {
-          severe_hold_ = severe_hold_initial;
+          if (last_severe_at_ && (now - *last_severe_at_) <= std::chrono::seconds {30}) {
+            severe_hold_ = std::min(severe_hold_ * 2, severe_hold_max);
+          } else {
+            severe_hold_ = severe_hold_initial;
+          }
+          last_severe_at_ = now;
+          extend_hold(now + severe_hold_);
         }
-        last_severe_at_ = now;
-        extend_hold(now + severe_hold_);
         after_frame_ = last_sent;
         reset_clean_counters(now);
         current_bps_ = next_bps;
@@ -281,7 +328,7 @@ namespace stream::pacing {
           old_bps,
           next_bps,
           compute_batch_packets(next_bps, wire_bytes_),
-          "unrecoverable FEC loss",
+          gentle ? "unprotected detail backoff" : "unrecoverable FEC loss",
         };
       }
 

@@ -14,7 +14,6 @@
 #include <optional>
 #include <span>
 #include <string>
-#include <unordered_map>
 #include <vector>
 
 namespace pyrowave::policy {
@@ -115,6 +114,27 @@ namespace pyrowave::policy {
     std::size_t frame_limit = 0
   );
 
+  /**
+   * @brief Append a record-framed frame directly from GPU-mapped raw bitstream and metadata.
+   *
+   * Produces the exact same wire layout, block ordering, padding, critical_bytes, and
+   * frame_limit fallback as `packetize(SIZE_MAX)` + `write_record_frame()`, without
+   * copying through an intermediate full-frame bitstream buffer.
+   *
+   * @param mapped_bitstream Raw GPU bitstream buffer (`BitstreamHeader` + payload words).
+   * @param mapped_metadata Array of 8-byte `{uint32_t offset_u32, uint32_t num_words}` entries.
+   */
+  std::optional<record_frame_stats_t> write_record_frame_from_mapped(
+    std::span<const std::uint8_t> mapped_bitstream,
+    std::span<const std::uint8_t> mapped_metadata,
+    std::uint32_t width,
+    std::uint32_t height,
+    bool chroma444,
+    std::size_t shard_payload,
+    std::vector<std::uint8_t> &out,
+    std::size_t frame_limit = 0
+  );
+
   /// Append a length-prefixed frame (`[u32 LE count] { [u32 LE size] [bytes] }`) to `out`.
   void write_length_prefixed_frame(
     std::span<const packet_t> packets,
@@ -152,6 +172,9 @@ namespace pyrowave::policy {
    * @return One entry per shard, or empty when the frame cannot be walked.
    */
   std::vector<bool> record_start_shards(std::span<const std::uint8_t> frame, std::size_t shard_payload);
+
+  /// Reusable-buffer variant of `record_start_shards()` writing 0/1 flags into `out`.
+  void record_start_shards(std::span<const std::uint8_t> frame, std::size_t shard_payload, std::vector<std::uint8_t> &out);
 
   /**
    * @brief Parse a record-framed frame the way a receiver does.
@@ -212,13 +235,36 @@ namespace pyrowave::policy {
     detail_fec_t observe(std::span<const std::uint8_t> frame, std::chrono::steady_clock::time_point when, int bitrate_kbps);
 
   private:
+    struct flat_block_hash_map_t {
+      struct entry_t {
+        std::uint32_t key = 0;
+        std::uint32_t generation = 0;
+        std::uint64_t hash = 0;
+      };
+
+      void clear();
+      void prepare(std::size_t expected_count);
+      bool insert_unique(std::uint32_t key, std::uint64_t hash);
+      bool find(std::uint32_t key, std::uint64_t &out_hash) const;
+      void swap(flat_block_hash_map_t &other) noexcept;
+      [[nodiscard]] bool empty() const noexcept {
+        return count == 0;
+      }
+
+      std::vector<entry_t> slots;
+      std::uint32_t current_generation = 1;
+      std::size_t count = 0;
+    };
+
     double nominal_interval;
-    std::unordered_map<std::uint32_t, std::uint64_t> previous_blocks;
+    flat_block_hash_map_t previous_blocks;
+    flat_block_hash_map_t current_blocks;
     std::size_t previous_record_bytes = 0;
     std::uint64_t previous_format = 0;
     std::optional<std::chrono::steady_clock::time_point> previous_time;
     double interval = 0.0;
     double stable_seconds = 0.0;
+    std::size_t consecutive_slow_frames = 0;
   };
 
   /// RTP extension, Ethernet framing, IPv6, UDP, and AES-GCM prefix.
@@ -229,6 +275,8 @@ namespace pyrowave::policy {
     int critical_fec_percentage;
     std::size_t min_parity_shards = 2;
     std::size_t envelope_bytes = 0;
+    std::size_t wire_overhead_bytes = 0;  ///< 0 = conservative MAX_PACKET_WIRE_OVERHEAD_BYTES (134)
+    std::size_t critical_shards_cap = 0;  ///< 0 = worst-case max_critical_parity()
   };
 
   /// Frame payload that fits a wire allowance, including headers and baseline FEC.
@@ -251,6 +299,7 @@ namespace pyrowave::policy {
     budget_t(int framerate, int bitrate_kbps, std::size_t max_frame_bytes, bool stable_frame_size = false, std::optional<wire_budget_t> transport = std::nullopt);
 
     void set_bitrate(int bitrate_kbps);
+    void set_critical_shards_cap(std::size_t cap);
 
     /// Report an encoding attempt, including repeats of the previous capture.
     void on_frame(std::chrono::steady_clock::time_point when);
@@ -260,11 +309,15 @@ namespace pyrowave::policy {
       return budget;
     }
 
+    /// Single nominal frame budget at the negotiated framerate and current bitrate.
+    [[nodiscard]] std::size_t nominal_bytes_per_frame() const;
+
     [[nodiscard]] double frame_fps() const {
       return frame_interval > 0.0 ? 1.0 / frame_interval : 0.0;
     }
 
   private:
+    [[nodiscard]] std::size_t compute_budget(double interval_seconds) const;
     void update();
 
     std::optional<wire_budget_t> transport;

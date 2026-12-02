@@ -13,9 +13,12 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <span>
+#include <string>
 #include <vector>
 
 namespace {
@@ -629,8 +632,8 @@ TEST(PyroWaveMacosMetal, CachedIOSurfaceReflectsInPlaceUpdatesAndEvictsLRU) {
     EXPECT_GT(compute_psnr_10bit(ref_b_v, got_v), 30.0);
     EXPECT_LT(compute_psnr_10bit(ref_a_y, got_y), 15.0);
 
-    // 3. Evict LRU cache entry by cycling 16 distinct IOSurfaces (> 12-slot cache), then re-encode pb.
-    for (int i = 0; i < 16; i++) {
+    // 3. Evict LRU cache entry by cycling 36 distinct IOSurfaces (> 32-slot cache), then re-encode pb.
+    for (int i = 0; i < 36; i++) {
       cv_pixel_buffer_guard_t extra {create_iosurface_pixel_buffer(width, height, kCVPixelFormatType_444YpCbCr10BiPlanarFullRange)};
       ASSERT_NE(extra.ref, nullptr);
       ASSERT_EQ(CVPixelBufferLockBaseAddress(extra.ref, 0), kCVReturnSuccess);
@@ -1155,5 +1158,409 @@ TEST(PyroWaveMacosMetal, UnorderedDirectRecordAndOnePassDecodeRoundtrip) {
 
     id<MTLCommandBuffer> cmd_bad = [queue commandBuffer];
     EXPECT_EQ(pyrowave_decoder_decode_record_frame_gpu(dec.ref, (__bridge pyrowave_mtl_command_buffer) cmd_bad, &uo_bufs, unordered_frame.data(), unordered_frame.size() - 4), PYROWAVE_ERROR_CORRUPT_BITSTREAM);
+  }
+}
+
+namespace {
+  struct sc_env_guard_t {
+    const char *name;
+    bool had_prev = false;
+    std::string prev;
+    sc_env_guard_t(const char *env_name, const char *val):
+        name {env_name} {
+      if (const char *old = std::getenv(env_name)) {
+        had_prev = true;
+        prev = old;
+      }
+      setenv(env_name, val, 1);
+    }
+    ~sc_env_guard_t() {
+      if (had_prev) {
+        setenv(name, prev.c_str(), 1);
+      } else {
+        unsetenv(name);
+      }
+    }
+  };
+}  // namespace
+
+TEST(PyroWaveMacosMetal, Q0DirectPackMatchesRdoPixelExactAndHandlesOverflowFallback) {
+  @autoreleasepool {
+    id<MTLDevice> mtl = MTLCreateSystemDefaultDevice();
+    if (!mtl || !pyrowave_device_is_supported((__bridge pyrowave_mtl_device) mtl)) {
+      GTEST_SKIP() << "Apple7+ Metal device not available";
+    }
+
+    pyrowave_device_guard_t dev;
+    pyrowave_device_create_info dev_info {};
+    dev_info.mtl_device = (__bridge pyrowave_mtl_device) mtl;
+    ASSERT_EQ(pyrowave_device_create(&dev_info, &dev.ref), PYROWAVE_SUCCESS);
+
+    id<MTLCommandQueue> queue = [mtl newCommandQueue];
+    ASSERT_NE(queue, nil);
+
+    // 1. Non-aligned 300x180 10-bit 4:4:4 XF44: compare RDO vs q=0 direct-pack at generous budget
+    //    and force overflow fallback on high-entropy noise at tight budget.
+    {
+      constexpr int width = 300;
+      constexpr int height = 180;
+
+      pyrowave_encoder_guard_t enc_rdo, enc_q0;
+      pyrowave_encoder_create_info enc_info {dev.ref, width, height, PYROWAVE_CHROMA_SUBSAMPLING_444};
+      ASSERT_EQ(pyrowave_encoder_create(&enc_info, &enc_rdo.ref), PYROWAVE_SUCCESS);
+      ASSERT_EQ(pyrowave_encoder_create(&enc_info, &enc_q0.ref), PYROWAVE_SUCCESS);
+
+      pyrowave_decoder_guard_t dec;
+      pyrowave_decoder_create_info dec_info {dev.ref, width, height, PYROWAVE_CHROMA_SUBSAMPLING_444};
+      ASSERT_EQ(pyrowave_decoder_create(&dec_info, &dec.ref), PYROWAVE_SUCCESS);
+
+      cv_pixel_buffer_guard_t pb_smooth {create_iosurface_pixel_buffer(width, height, kCVPixelFormatType_444YpCbCr10BiPlanarFullRange)};
+      cv_pixel_buffer_guard_t pb_noise {create_iosurface_pixel_buffer(width, height, kCVPixelFormatType_444YpCbCr10BiPlanarFullRange)};
+      ASSERT_NE(pb_smooth.ref, nullptr);
+      ASSERT_NE(pb_noise.ref, nullptr);
+
+      auto fill_smooth = [&](CVPixelBufferRef pb) {
+        ASSERT_EQ(CVPixelBufferLockBaseAddress(pb, 0), kCVReturnSuccess);
+        auto *y_dst = static_cast<std::uint8_t *>(CVPixelBufferGetBaseAddressOfPlane(pb, 0));
+        const size_t y_stride = CVPixelBufferGetBytesPerRowOfPlane(pb, 0);
+        auto *uv_dst = static_cast<std::uint8_t *>(CVPixelBufferGetBaseAddressOfPlane(pb, 1));
+        const size_t uv_stride = CVPixelBufferGetBytesPerRowOfPlane(pb, 1);
+        for (int y = 0; y < height; y++) {
+          auto *y_row = reinterpret_cast<std::uint16_t *>(y_dst + y * y_stride);
+          auto *uv_row = reinterpret_cast<std::uint16_t *>(uv_dst + y * uv_stride);
+          for (int x = 0; x < width; x++) {
+            const std::uint16_t y10 = static_cast<std::uint16_t>(128 + ((x * 3 + y * 5) % 600));
+            const std::uint16_t u10 = static_cast<std::uint16_t>(200 + ((x * 2 + y * 3) % 500));
+            const std::uint16_t v10 = static_cast<std::uint16_t>(780 - ((x * 3 + y * 2) % 500));
+            y_row[x] = static_cast<std::uint16_t>(y10 << 6);
+            uv_row[x * 2 + 0] = static_cast<std::uint16_t>(u10 << 6);
+            uv_row[x * 2 + 1] = static_cast<std::uint16_t>(v10 << 6);
+          }
+        }
+        ASSERT_EQ(CVPixelBufferUnlockBaseAddress(pb, 0), kCVReturnSuccess);
+      };
+
+      auto fill_noise = [&](CVPixelBufferRef pb, std::vector<std::uint16_t> &ref_y) {
+        ref_y.resize(width * height);
+        ASSERT_EQ(CVPixelBufferLockBaseAddress(pb, 0), kCVReturnSuccess);
+        auto *y_dst = static_cast<std::uint8_t *>(CVPixelBufferGetBaseAddressOfPlane(pb, 0));
+        const size_t y_stride = CVPixelBufferGetBytesPerRowOfPlane(pb, 0);
+        auto *uv_dst = static_cast<std::uint8_t *>(CVPixelBufferGetBaseAddressOfPlane(pb, 1));
+        const size_t uv_stride = CVPixelBufferGetBytesPerRowOfPlane(pb, 1);
+        std::uint32_t rng = 0x13579BDFu;
+        for (int y = 0; y < height; y++) {
+          auto *y_row = reinterpret_cast<std::uint16_t *>(y_dst + y * y_stride);
+          auto *uv_row = reinterpret_cast<std::uint16_t *>(uv_dst + y * uv_stride);
+          for (int x = 0; x < width; x++) {
+            rng ^= rng << 13;
+            rng ^= rng >> 17;
+            rng ^= rng << 5;
+            const std::uint16_t y10 = static_cast<std::uint16_t>(64 + (rng & 0x37Fu));
+            const std::uint16_t u10 = static_cast<std::uint16_t>(64 + ((rng >> 10) & 0x37Fu));
+            const std::uint16_t v10 = static_cast<std::uint16_t>(960 - ((rng >> 20) & 0x37Fu));
+            y_row[x] = static_cast<std::uint16_t>(y10 << 6);
+            uv_row[x * 2 + 0] = static_cast<std::uint16_t>(u10 << 6);
+            uv_row[x * 2 + 1] = static_cast<std::uint16_t>(v10 << 6);
+            ref_y[y * width + x] = y10;
+          }
+        }
+        ASSERT_EQ(CVPixelBufferUnlockBaseAddress(pb, 0), kCVReturnSuccess);
+      };
+
+      fill_smooth(pb_smooth.ref);
+      std::vector<std::uint16_t> noise_ref_y;
+      fill_noise(pb_noise.ref, noise_ref_y);
+
+      auto encode_record = [&](pyrowave_encoder enc, CVPixelBufferRef pb, std::size_t budget) {
+        pyrowave_gpu_input input {};
+        input.planes[0] = CVPixelBufferGetIOSurface(pb);
+        const pyrowave_rate_control rc {budget};
+        EXPECT_EQ(pyrowave_encoder_encode_gpu(enc, &input, &rc), PYROWAVE_SUCCESS);
+
+        std::uint8_t seq_hdr[8] {};
+        const void *payload = nullptr;
+        std::size_t payload_bytes = 0;
+        EXPECT_EQ(pyrowave_encoder_get_unordered_record_frame_view(enc, seq_hdr, &payload, &payload_bytes), PYROWAVE_SUCCESS);
+        std::vector<std::uint8_t> framed;
+        framed.reserve(8 + payload_bytes);
+        framed.insert(framed.end(), seq_hdr, seq_hdr + 8);
+        const auto *u8 = static_cast<const std::uint8_t *>(payload);
+        framed.insert(framed.end(), u8, u8 + payload_bytes);
+        return framed;
+      };
+
+      auto decode_record = [&](const std::vector<std::uint8_t> &framed,
+                               std::vector<std::uint16_t> &oy,
+                               std::vector<std::uint16_t> &ou,
+                               std::vector<std::uint16_t> &ov) {
+        id<MTLTexture> ty = make_shared_output_texture(mtl, MTLPixelFormatR16Unorm, width, height);
+        id<MTLTexture> tu = make_shared_output_texture(mtl, MTLPixelFormatR16Unorm, width, height);
+        id<MTLTexture> tv = make_shared_output_texture(mtl, MTLPixelFormatR16Unorm, width, height);
+        pyrowave_gpu_buffers bufs {{(__bridge pyrowave_mtl_texture) ty, (__bridge pyrowave_mtl_texture) tu, (__bridge pyrowave_mtl_texture) tv}};
+        id<MTLCommandBuffer> cmd = [queue commandBuffer];
+        ASSERT_EQ(pyrowave_decoder_decode_record_frame_gpu(dec.ref, (__bridge pyrowave_mtl_command_buffer) cmd, &bufs, framed.data(), framed.size()), PYROWAVE_SUCCESS);
+        [cmd commit];
+        [cmd waitUntilCompleted];
+        ASSERT_NE(cmd.status, MTLCommandBufferStatusError);
+        oy.resize(width * height);
+        ou.resize(width * height);
+        ov.resize(width * height);
+        [ty getBytes:oy.data() bytesPerRow:width * sizeof(std::uint16_t) fromRegion:MTLRegionMake2D(0, 0, width, height) mipmapLevel:0];
+        [tu getBytes:ou.data() bytesPerRow:width * sizeof(std::uint16_t) fromRegion:MTLRegionMake2D(0, 0, width, height) mipmapLevel:0];
+        [tv getBytes:ov.data() bytesPerRow:width * sizeof(std::uint16_t) fromRegion:MTLRegionMake2D(0, 0, width, height) mipmapLevel:0];
+      };
+
+      std::vector<std::uint8_t> rdo_framed, q0_framed, rdo_pkt_framed, q0_pkt_framed;
+      {
+        sc_env_guard_t guard("PYROWAVE_Q0_FAST_PATH", "0");
+        rdo_framed = encode_record(enc_rdo.ref, pb_smooth.ref, 256000);
+        rdo_pkt_framed = encode_bitstream(enc_rdo.ref, pb_smooth.ref, 256000);
+      }
+      {
+        sc_env_guard_t guard("PYROWAVE_Q0_FAST_PATH", "1");
+        q0_framed = encode_record(enc_q0.ref, pb_smooth.ref, 256000);
+        q0_pkt_framed = encode_bitstream(enc_q0.ref, pb_smooth.ref, 256000);
+      }
+
+      EXPECT_EQ(q0_framed.size(), rdo_framed.size());
+      EXPECT_EQ(q0_pkt_framed.size(), rdo_pkt_framed.size());
+
+      std::vector<std::uint16_t> rdo_y, rdo_u, rdo_v, q0_y, q0_u, q0_v;
+      decode_record(rdo_framed, rdo_y, rdo_u, rdo_v);
+      decode_record(q0_framed, q0_y, q0_u, q0_v);
+      EXPECT_EQ(q0_y, rdo_y);
+      EXPECT_EQ(q0_u, rdo_u);
+      EXPECT_EQ(q0_v, rdo_v);
+
+      std::vector<std::uint16_t> pkt_rdo_y, pkt_rdo_u, pkt_rdo_v, pkt_q0_y, pkt_q0_u, pkt_q0_v;
+      decode_record(rdo_pkt_framed, pkt_rdo_y, pkt_rdo_u, pkt_rdo_v);
+      decode_record(q0_pkt_framed, pkt_q0_y, pkt_q0_u, pkt_q0_v);
+      EXPECT_EQ(pkt_q0_y, pkt_rdo_y);
+      EXPECT_EQ(pkt_q0_u, pkt_rdo_u);
+      EXPECT_EQ(pkt_q0_v, pkt_rdo_v);
+
+      // Force q=0 overflow at tight 6000-byte budget on noisy frame -> seamless RDO fallback.
+      std::vector<std::uint8_t> rdo_noise_framed, fb_noise_framed;
+      {
+        sc_env_guard_t guard("PYROWAVE_Q0_FAST_PATH", "0");
+        rdo_noise_framed = encode_record(enc_rdo.ref, pb_noise.ref, 6000);
+      }
+      {
+        sc_env_guard_t guard("PYROWAVE_Q0_FAST_PATH", "1");
+        fb_noise_framed = encode_record(enc_q0.ref, pb_noise.ref, 6000);
+      }
+      EXPECT_LE(fb_noise_framed.size(), 6200u);
+      EXPECT_EQ(fb_noise_framed.size(), rdo_noise_framed.size());
+      decode_record(rdo_noise_framed, rdo_y, rdo_u, rdo_v);
+      decode_record(fb_noise_framed, q0_y, q0_u, q0_v);
+      EXPECT_EQ(q0_y, rdo_y);
+      EXPECT_EQ(q0_u, rdo_u);
+      EXPECT_EQ(q0_v, rdo_v);
+    }
+
+    // 2. Non-aligned 300x180 8-bit 4:2:0 NV12: cover 4:2:0 L0 + L1..L4 q=0 direct-pack equivalence.
+    {
+      constexpr int width = 300;
+      constexpr int height = 180;
+      constexpr int cw = width / 2;
+      constexpr int ch = height / 2;
+
+      pyrowave_encoder_guard_t enc_rdo, enc_q0;
+      pyrowave_encoder_create_info enc_info {dev.ref, width, height, PYROWAVE_CHROMA_SUBSAMPLING_420};
+      ASSERT_EQ(pyrowave_encoder_create(&enc_info, &enc_rdo.ref), PYROWAVE_SUCCESS);
+      ASSERT_EQ(pyrowave_encoder_create(&enc_info, &enc_q0.ref), PYROWAVE_SUCCESS);
+
+      pyrowave_decoder_guard_t dec;
+      pyrowave_decoder_create_info dec_info {dev.ref, width, height, PYROWAVE_CHROMA_SUBSAMPLING_420};
+      ASSERT_EQ(pyrowave_decoder_create(&dec_info, &dec.ref), PYROWAVE_SUCCESS);
+
+      cv_pixel_buffer_guard_t pb {create_iosurface_pixel_buffer(width, height, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange)};
+      ASSERT_NE(pb.ref, nullptr);
+
+      ASSERT_EQ(CVPixelBufferLockBaseAddress(pb.ref, 0), kCVReturnSuccess);
+      auto *y_dst = static_cast<std::uint8_t *>(CVPixelBufferGetBaseAddressOfPlane(pb.ref, 0));
+      const size_t y_stride = CVPixelBufferGetBytesPerRowOfPlane(pb.ref, 0);
+      for (int y = 0; y < height; y++) {
+        for (int x = 0; x < width; x++) {
+          y_dst[y * y_stride + x] = static_cast<std::uint8_t>(20 + ((x * 5 + y * 3) % 200));
+        }
+      }
+      auto *uv_dst = static_cast<std::uint8_t *>(CVPixelBufferGetBaseAddressOfPlane(pb.ref, 1));
+      const size_t uv_stride = CVPixelBufferGetBytesPerRowOfPlane(pb.ref, 1);
+      for (int y = 0; y < ch; y++) {
+        for (int x = 0; x < cw; x++) {
+          uv_dst[y * uv_stride + x * 2 + 0] = static_cast<std::uint8_t>(48 + ((x * 3 + y * 5) % 150));
+          uv_dst[y * uv_stride + x * 2 + 1] = static_cast<std::uint8_t>(204 - ((x * 5 + y * 3) % 150));
+        }
+      }
+      ASSERT_EQ(CVPixelBufferUnlockBaseAddress(pb.ref, 0), kCVReturnSuccess);
+
+      auto encode_record = [&](pyrowave_encoder enc) {
+        pyrowave_gpu_input input {};
+        input.planes[0] = CVPixelBufferGetIOSurface(pb.ref);
+        const pyrowave_rate_control rc {192000};
+        EXPECT_EQ(pyrowave_encoder_encode_gpu(enc, &input, &rc), PYROWAVE_SUCCESS);
+        std::uint8_t seq_hdr[8] {};
+        const void *payload = nullptr;
+        std::size_t payload_bytes = 0;
+        EXPECT_EQ(pyrowave_encoder_get_unordered_record_frame_view(enc, seq_hdr, &payload, &payload_bytes), PYROWAVE_SUCCESS);
+        std::vector<std::uint8_t> framed;
+        framed.reserve(8 + payload_bytes);
+        framed.insert(framed.end(), seq_hdr, seq_hdr + 8);
+        const auto *u8 = static_cast<const std::uint8_t *>(payload);
+        framed.insert(framed.end(), u8, u8 + payload_bytes);
+        return framed;
+      };
+
+      std::vector<std::uint8_t> rdo_framed, q0_framed;
+      {
+        sc_env_guard_t guard("PYROWAVE_Q0_FAST_PATH", "0");
+        rdo_framed = encode_record(enc_rdo.ref);
+      }
+      {
+        sc_env_guard_t guard("PYROWAVE_Q0_FAST_PATH", "1");
+        q0_framed = encode_record(enc_q0.ref);
+      }
+      EXPECT_EQ(q0_framed.size(), rdo_framed.size());
+
+      auto decode_nv12 = [&](const std::vector<std::uint8_t> &framed,
+                             std::vector<std::uint8_t> &oy,
+                             std::vector<std::uint8_t> &ou,
+                             std::vector<std::uint8_t> &ov) {
+        id<MTLTexture> ty = make_shared_output_texture(mtl, MTLPixelFormatR8Unorm, width, height);
+        id<MTLTexture> tu = make_shared_output_texture(mtl, MTLPixelFormatR8Unorm, cw, ch);
+        id<MTLTexture> tv = make_shared_output_texture(mtl, MTLPixelFormatR8Unorm, cw, ch);
+        pyrowave_gpu_buffers bufs {{(__bridge pyrowave_mtl_texture) ty, (__bridge pyrowave_mtl_texture) tu, (__bridge pyrowave_mtl_texture) tv}};
+        id<MTLCommandBuffer> cmd = [queue commandBuffer];
+        ASSERT_EQ(pyrowave_decoder_decode_record_frame_gpu(dec.ref, (__bridge pyrowave_mtl_command_buffer) cmd, &bufs, framed.data(), framed.size()), PYROWAVE_SUCCESS);
+        [cmd commit];
+        [cmd waitUntilCompleted];
+        ASSERT_NE(cmd.status, MTLCommandBufferStatusError);
+        oy.resize(width * height);
+        ou.resize(cw * ch);
+        ov.resize(cw * ch);
+        [ty getBytes:oy.data() bytesPerRow:width fromRegion:MTLRegionMake2D(0, 0, width, height) mipmapLevel:0];
+        [tu getBytes:ou.data() bytesPerRow:cw fromRegion:MTLRegionMake2D(0, 0, cw, ch) mipmapLevel:0];
+        [tv getBytes:ov.data() bytesPerRow:cw fromRegion:MTLRegionMake2D(0, 0, cw, ch) mipmapLevel:0];
+      };
+
+      std::vector<std::uint8_t> rdo_y, rdo_u, rdo_v, q0_y, q0_u, q0_v;
+      decode_nv12(rdo_framed, rdo_y, rdo_u, rdo_v);
+      decode_nv12(q0_framed, q0_y, q0_u, q0_v);
+      EXPECT_EQ(q0_y, rdo_y);
+      EXPECT_EQ(q0_u, rdo_u);
+      EXPECT_EQ(q0_v, rdo_v);
+    }
+  }
+}
+
+TEST(PyroWaveMacosMetal, ZeroCopyRingRetainsLeasedBuffersAcrossSubsequentEncodesAndDestroy) {
+  @autoreleasepool {
+    id<MTLDevice> mtl = MTLCreateSystemDefaultDevice();
+    if (!mtl || !pyrowave_device_is_supported((__bridge pyrowave_mtl_device) mtl)) {
+      GTEST_SKIP() << "Apple7+ Metal device not available";
+    }
+
+    constexpr int width = 256;
+    constexpr int height = 128;
+
+    pyrowave_device_guard_t dev;
+    pyrowave_device_create_info dev_info {};
+    dev_info.mtl_device = (__bridge pyrowave_mtl_device) mtl;
+    ASSERT_EQ(pyrowave_device_create(&dev_info, &dev.ref), PYROWAVE_SUCCESS);
+
+    pyrowave_encoder enc_raw = nullptr;
+    pyrowave_encoder_create_info enc_info {dev.ref, width, height, PYROWAVE_CHROMA_SUBSAMPLING_444};
+    ASSERT_EQ(pyrowave_encoder_create(&enc_info, &enc_raw), PYROWAVE_SUCCESS);
+
+    pyrowave_decoder_guard_t dec;
+    pyrowave_decoder_create_info dec_info {dev.ref, width, height, PYROWAVE_CHROMA_SUBSAMPLING_444};
+    ASSERT_EQ(pyrowave_decoder_create(&dec_info, &dec.ref), PYROWAVE_SUCCESS);
+
+    cv_pixel_buffer_guard_t pb {create_iosurface_pixel_buffer(width, height, kCVPixelFormatType_444YpCbCr10BiPlanarFullRange)};
+    ASSERT_NE(pb.ref, nullptr);
+
+    struct leased_frame_t {
+      std::shared_ptr<const void> owner;
+      const std::uint8_t *data = nullptr;
+      std::size_t size = 0;
+      std::vector<std::uint8_t> snapshot;
+      std::vector<std::uint16_t> ref_y;
+    };
+    std::vector<leased_frame_t> leases;
+
+    for (int f = 0; f < 6; f++) {
+      std::vector<std::uint16_t> ref_y(width * height);
+      ASSERT_EQ(CVPixelBufferLockBaseAddress(pb.ref, 0), kCVReturnSuccess);
+      auto *y_dst = static_cast<std::uint8_t *>(CVPixelBufferGetBaseAddressOfPlane(pb.ref, 0));
+      const size_t y_stride = CVPixelBufferGetBytesPerRowOfPlane(pb.ref, 0);
+      auto *uv_dst = static_cast<std::uint8_t *>(CVPixelBufferGetBaseAddressOfPlane(pb.ref, 1));
+      const size_t uv_stride = CVPixelBufferGetBytesPerRowOfPlane(pb.ref, 1);
+      for (int y = 0; y < height; y++) {
+        auto *y_row = reinterpret_cast<std::uint16_t *>(y_dst + y * y_stride);
+        auto *uv_row = reinterpret_cast<std::uint16_t *>(uv_dst + y * uv_stride);
+        for (int x = 0; x < width; x++) {
+          const std::uint16_t y10 = static_cast<std::uint16_t>(100 + ((x * (3 + f) + y * 5 + f * 71) % 700));
+          const std::uint16_t u10 = static_cast<std::uint16_t>(200 + ((x * 2 + y * 3 + f * 41) % 600));
+          const std::uint16_t v10 = static_cast<std::uint16_t>(820 - ((x * 3 + y * 2 + f * 53) % 600));
+          y_row[x] = static_cast<std::uint16_t>(y10 << 6);
+          uv_row[x * 2 + 0] = static_cast<std::uint16_t>(u10 << 6);
+          uv_row[x * 2 + 1] = static_cast<std::uint16_t>(v10 << 6);
+          ref_y[y * width + x] = y10;
+        }
+      }
+      ASSERT_EQ(CVPixelBufferUnlockBaseAddress(pb.ref, 0), kCVReturnSuccess);
+
+      pyrowave_gpu_input input {};
+      input.planes[0] = CVPixelBufferGetIOSurface(pb.ref);
+      const pyrowave_rate_control rc {96000};
+      ASSERT_EQ(pyrowave_encoder_encode_gpu(enc_raw, &input, &rc), PYROWAVE_SUCCESS);
+
+      const void *fdata = nullptr;
+      std::size_t fsize = 0;
+      void *raw_owner = nullptr;
+      pyrowave_buffer_release_cb rel_cb = nullptr;
+      ASSERT_EQ(pyrowave_encoder_acquire_unordered_record_frame(enc_raw, &fdata, &fsize, &raw_owner, &rel_cb), PYROWAVE_SUCCESS);
+      ASSERT_NE(fdata, nullptr);
+      ASSERT_GE(fsize, 8u);
+      ASSERT_NE(raw_owner, nullptr);
+      ASSERT_NE(rel_cb, nullptr);
+
+      leased_frame_t entry;
+      entry.owner = std::shared_ptr<const void>(raw_owner, [rel_cb](const void *p) {
+        rel_cb(const_cast<void *>(p));
+      });
+      entry.data = static_cast<const std::uint8_t *>(fdata);
+      entry.size = fsize;
+      entry.snapshot.assign(entry.data, entry.data + entry.size);
+      entry.ref_y = std::move(ref_y);
+      leases.push_back(std::move(entry));
+    }
+
+    // Destroy the encoder BEFORE reading and decoding all 6 concurrently held leases.
+    pyrowave_encoder_destroy(enc_raw);
+    enc_raw = nullptr;
+
+    id<MTLCommandQueue> queue = [mtl newCommandQueue];
+    ASSERT_NE(queue, nil);
+    id<MTLTexture> ty = make_shared_output_texture(mtl, MTLPixelFormatR16Unorm, width, height);
+    id<MTLTexture> tu = make_shared_output_texture(mtl, MTLPixelFormatR16Unorm, width, height);
+    id<MTLTexture> tv = make_shared_output_texture(mtl, MTLPixelFormatR16Unorm, width, height);
+    pyrowave_gpu_buffers bufs {{(__bridge pyrowave_mtl_texture) ty, (__bridge pyrowave_mtl_texture) tu, (__bridge pyrowave_mtl_texture) tv}};
+
+    for (const auto &lease : leases) {
+      ASSERT_EQ(std::memcmp(lease.data, lease.snapshot.data(), lease.size), 0);
+      id<MTLCommandBuffer> cmd = [queue commandBuffer];
+      ASSERT_EQ(pyrowave_decoder_decode_record_frame_gpu(dec.ref, (__bridge pyrowave_mtl_command_buffer) cmd, &bufs, lease.data, lease.size), PYROWAVE_SUCCESS);
+      [cmd commit];
+      [cmd waitUntilCompleted];
+      ASSERT_NE(cmd.status, MTLCommandBufferStatusError);
+
+      std::vector<std::uint16_t> got_y(width * height);
+      [ty getBytes:got_y.data() bytesPerRow:width * sizeof(std::uint16_t) fromRegion:MTLRegionMake2D(0, 0, width, height) mipmapLevel:0];
+      EXPECT_GT(compute_psnr_10bit(lease.ref_y, got_y), 35.0);
+    }
+
+    leases.clear();
   }
 }

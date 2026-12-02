@@ -14,12 +14,35 @@
 // platform includes
 #include <CoreGraphics/CoreGraphics.h>
 
+#include <cstdint>
+#include <string>
+
+namespace boost::asio::ip {
+  class address;
+}
+
 namespace video {
   struct config_t;
 }
 
 namespace platf {
   class display_t;
+
+  struct routed_link_info_t {
+    std::uint32_t if_index = 0;
+    std::string alias;
+    std::uint64_t transmit_bps = 0;
+    bool is_wireless = false;
+  };
+
+  /**
+   * @brief Returns the outbound physical wired link speed (bps) toward `remote`, or 0 for wireless/virtual/unknown.
+   */
+  std::uint64_t routed_link_bps(
+    const boost::asio::ip::address &local,
+    const boost::asio::ip::address &remote,
+    routed_link_info_t *info = nullptr
+  );
 
   bool is_screen_capture_allowed();
 

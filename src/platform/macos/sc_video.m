@@ -254,6 +254,9 @@ bool macos_sc_sample_screen_rect(CMSampleBufferRef sample_buffer, double *x, dou
   NSMutableArray<SCVideoCapture *> *_captures;
 }
 
+@synthesize hdr = _hdr;
+@synthesize preferRec709Sdr = _preferRec709Sdr;
+
 - (id)initWithDisplay:(CGDirectDisplayID)displayID frameRate:(int)frameRate {
   // Skips AVVideo's initializer, which would set up AVCaptureScreenInput.
   self = [super init];
@@ -334,6 +337,10 @@ bool macos_sc_sample_screen_rect(CMSampleBufferRef sample_buffer, double *x, dou
     }
     configuration.colorSpaceName = kCGColorSpaceITUR_2100_PQ;
     configuration.colorMatrix = kCVImageBufferYCbCrMatrix_ITU_R_2020;
+  } else if (self.preferRec709Sdr &&
+             (self.pixelFormat == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange ||
+              self.pixelFormat == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange)) {
+    configuration.colorMatrix = kCVImageBufferYCbCrMatrix_ITU_R_709_2;
   }
   configuration.minimumFrameInterval = self.minFrameDuration;
   BOOL showCursor = YES;
@@ -380,6 +387,50 @@ bool macos_sc_sample_screen_rect(CMSampleBufferRef sample_buffer, double *x, dou
   }
   [super setFrameWidth:frameWidth frameHeight:frameHeight];
   [self reconfigureActiveCaptures];
+}
+
+- (void)setHdr:(BOOL)hdr {
+  if (_hdr == hdr) {
+    return;
+  }
+  _hdr = hdr;
+  [self reconfigureActiveCaptures];
+}
+
+- (void)setPreferRec709Sdr:(BOOL)preferRec709Sdr {
+  if (_preferRec709Sdr == preferRec709Sdr) {
+    return;
+  }
+  _preferRec709Sdr = preferRec709Sdr;
+  [self reconfigureActiveCaptures];
+}
+
+- (void)configureWidth:(int)frameWidth
+                height:(int)frameHeight
+           pixelFormat:(OSType)pixelFormat
+                   hdr:(BOOL)hdr
+       preferRec709Sdr:(BOOL)preferRec709Sdr {
+  BOOL changed = NO;
+  if (frameWidth > 0 && frameHeight > 0 &&
+      (self.frameWidth != frameWidth || self.frameHeight != frameHeight)) {
+    [super setFrameWidth:frameWidth frameHeight:frameHeight];
+    changed = YES;
+  }
+  if (self.pixelFormat != pixelFormat) {
+    [super setPixelFormat:pixelFormat];
+    changed = YES;
+  }
+  if (_hdr != hdr) {
+    _hdr = hdr;
+    changed = YES;
+  }
+  if (_preferRec709Sdr != preferRec709Sdr) {
+    _preferRec709Sdr = preferRec709Sdr;
+    changed = YES;
+  }
+  if (changed) {
+    [self reconfigureActiveCaptures];
+  }
 }
 
 - (dispatch_semaphore_t)capture:(FrameCallbackBlock)frameCallback {

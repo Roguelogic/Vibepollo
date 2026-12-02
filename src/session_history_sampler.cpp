@@ -256,6 +256,7 @@ namespace session_history::sampler {
           .packets_sent_video = info.packets_sent,
           .frames_sent = info.frames_sent,
           .last_frame_index = info.last_frame_index,
+          .video_dropped = info.video_dropped,
           .client_reported_losses = info.client_reported_losses,
           .idr_requests = info.idr_requests,
           .ref_invalidations = info.invalidate_ref_count,

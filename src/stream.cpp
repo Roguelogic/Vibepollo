@@ -101,6 +101,7 @@ extern "C" {
   #include "src/platform/linux/display_backend.h"
 #endif
 #ifdef __APPLE__
+  #include "platform/macos/misc.h"
   #include "platform/macos/virtual_display.h"
 #endif
 
@@ -850,6 +851,7 @@ namespace stream {
       std::atomic<std::uint64_t> frames_sent {0};
       std::atomic<std::uint64_t> packets_sent {0};
       std::atomic<std::uint64_t> bytes_sent {0};
+      std::atomic<std::uint64_t> video_dropped {0};
       std::atomic<std::uint32_t> idr_requests {0};
       std::atomic<std::uint32_t> invalidate_ref_count {0};
       std::atomic<std::int64_t> client_reported_losses {0};
@@ -1103,6 +1105,7 @@ namespace stream {
       info.frames_sent = session->stats.frames_sent.load(std::memory_order_relaxed);
       info.packets_sent = session->stats.packets_sent.load(std::memory_order_relaxed);
       info.bytes_sent = session->stats.bytes_sent.load(std::memory_order_relaxed);
+      info.video_dropped = session->stats.video_dropped.load(std::memory_order_relaxed);
       info.idr_requests = session->stats.idr_requests.load(std::memory_order_relaxed);
       info.invalidate_ref_count = session->stats.invalidate_ref_count.load(std::memory_order_relaxed);
       info.client_reported_losses = session->stats.client_reported_losses.load(std::memory_order_relaxed);
@@ -1809,7 +1812,8 @@ namespace stream {
           {
             std::lock_guard lg {session->video.burst_guard_mutex};
             ev = session->video.burst_guard.on_fec_block(
-              std::chrono::steady_clock::now(), report->frame, *last_sent, report->block);
+              std::chrono::steady_clock::now(), report->frame, *last_sent, report->block,
+              report->unprotected_detail, report->lost_data);
           }
           log_burst_guard_event(ev);
         }
@@ -2514,6 +2518,7 @@ namespace stream {
       std::chrono::steady_clock::time_point last_route_check {};
       std::uint64_t cached_link_bps = 0;
       std::uint64_t cached_interface_id = 0;
+      bool cached_is_thunderbolt = false;
       std::string cached_link_alias = "unavailable";
       std::optional<std::chrono::steady_clock::time_point> last_prores_timestamp;
     };
@@ -2522,6 +2527,8 @@ namespace stream {
     // heap-allocate, zero-fault, and munmap hundreds of KiB per frame.
     std::vector<std::uint8_t> payload_scratch;
     payload_scratch.reserve(512 * 1024);
+    std::vector<std::uint8_t> record_starts_scratch;
+    record_starts_scratch.reserve(4096);
 
     // Persistent FEC block workspace and overlapped RS parity encoder reused across all
     // blocks and frames on this thread (zero per-block heap allocations once warmed up).
@@ -2694,10 +2701,22 @@ namespace stream {
           );
         }
         if (enqueued) {
+          if (const auto usb_dropped = session->video.direct_usb->take_dropped_frames(); usb_dropped > 0) {
+            session->stats.video_dropped.fetch_add(usb_dropped, std::memory_order_relaxed);
+          }
           session->stats.frames_sent.fetch_add(1, std::memory_order_relaxed);
           session->stats.packets_sent.fetch_add(1, std::memory_order_relaxed);
           session->stats.bytes_sent.fetch_add(raw_frame_bytes, std::memory_order_relaxed);
           session->stats.last_frame_index.store(packet->frame_index(), std::memory_order_relaxed);
+          const auto send_complete_timestamp = std::chrono::steady_clock::now();
+          const bool synthetic_input = session->config.monitor.input_only ||
+                                       session->config.monitor.capture_source == video::capture_source_e::synthetic_black;
+          session->stats.timing.record(
+            synthetic_input ? std::nullopt : packet->capture_timestamp,
+            packet->encoder_submitted_at,
+            packet->encoder_completed_at,
+            send_complete_timestamp
+          );
         } else if (!send_cancelled()) {
           BOOST_LOG(warning) << "Direct USB raw video channel closed; stopping session"sv;
           session::stop(*session);
@@ -2831,15 +2850,12 @@ namespace stream {
         fec_blocks_begin = std::begin(fec_blocks),
         fec_blocks_end = std::begin(fec_blocks) + fec_blocks_needed;
 
-      // Ordinary video modes compute this frame's actual FEC-expanded packet count
-      // for both explicit demand pacing and the default oversized/IDR burst guard.
-      std::size_t pacing_frame_packets = total_shards;
-      if (!pyrowave_session) {
-        pacing_frame_packets = 0;
-        for (std::size_t x = 0; x < fec_blocks_needed; ++x) {
-          const auto data_shards = (fec_blocks[x].size() + blocksize - 1) / blocksize;
-          pacing_frame_packets += pacing::fec_expanded_packets(data_shards, fec_block_percentages[x], min_parity_shards);
-        }
+      // Compute this frame's actual FEC-expanded packet count
+      // for explicit demand pacing, PyroWave Wi-Fi bursts, and the burst guard.
+      std::size_t pacing_frame_packets = 0;
+      for (std::size_t x = 0; x < fec_blocks_needed; ++x) {
+        const auto data_shards = (fec_blocks[x].size() + blocksize - 1) / blocksize;
+        pacing_frame_packets += pacing::fec_expanded_packets(data_shards, fec_block_percentages[x], min_parity_shards);
       }
 
       BOOST_LOG(verbose) << "Generating "sv << fec_blocks_needed << " FEC blocks"sv;
@@ -2869,6 +2885,8 @@ namespace stream {
           continue;
         }
         std::optional<pacing::packet_pace_t> adaptive_pace;
+        std::optional<pacing::packet_pace_t> burst_guard_pace;
+        bool default_burst_guard_active = false;
         if (pyrowave_session) {
           // Refresh the actual route periodically. Socket/interface discovery and
           // sysfs reads must not block the send path on every frame.
@@ -2879,6 +2897,7 @@ namespace stream {
             wire_timeline_state.last_route_check = packet_pop_timestamp;
             wire_timeline_state.cached_link_bps = 0;
             wire_timeline_state.cached_interface_id = 0;
+            wire_timeline_state.cached_is_thunderbolt = false;
             wire_timeline_state.cached_link_alias = "unavailable";
 #ifdef _WIN32
             platf::routed_link_info_t link_info;
@@ -2888,10 +2907,11 @@ namespace stream {
               wire_timeline_state.cached_link_alias = link_info.alias + " (ifType " + std::to_string(link_info.if_type) +
                                                        ", transmit " + std::to_string(link_info.transmit_bps / 1'000'000) + " Mbps)";
             }
-#elif defined(__linux__)
+#elif defined(__linux__) || defined(__APPLE__)
             platf::routed_link_info_t link_info;
             wire_timeline_state.cached_link_bps = platf::routed_link_bps(session_local_address, session->video.peer.address(), &link_info);
             wire_timeline_state.cached_interface_id = link_info.if_index;
+            wire_timeline_state.cached_is_thunderbolt = link_info.alias.rfind("anpi", 0) == 0;
             if (!link_info.alias.empty()) {
               wire_timeline_state.cached_link_alias = link_info.alias + " (transmit " + std::to_string(link_info.transmit_bps / 1'000'000) + " Mbps)";
             }
@@ -2899,7 +2919,7 @@ namespace stream {
           }
 #ifdef _WIN32
           link_interface_kind = "LUID";
-#elif defined(__linux__)
+#elif defined(__linux__) || defined(__APPLE__)
           link_interface_kind = "ifindex";
 #endif
           const auto link_bps = pyrowave::bandwidth::pacing_link_bps(
@@ -2912,15 +2932,45 @@ namespace stream {
           const auto ip_header_bytes = session->video.peer.address().is_v6() ? 40u : 20u;
           const auto wire_bytes = blocksize + 38 + ip_header_bytes + 8 +
                                   (session->video.cipher ? sizeof(video_packet_enc_prefix_t) : 0);
-          ratecontrol_packets_in_1ms = pyrowave::policy::pacing_packets_per_ms(
-            link_bps, stream_kbps, payload_blocksize, wire_bytes,
-            packet->data_size() + sizeof(frame_header), monitor.framerate, monitor.pyrowave_peer_pace_bps
-          );
+          std::uint64_t adaptive_rate_bps = 0;
+          if (!session->video.direct_usb &&
+              !session->video.peer.address().is_loopback() &&
+              monitor.pyrowave_peer_pace_bps == 0 &&
+              pacing_ceiling == 0) {
+            const auto pyrowave_link_ceiling_bps = link_bps > 0 ?
+                                                     (link_bps * 80 / 100) :
+                                                     (wire_timeline_state.cached_is_thunderbolt ? 8'000'000'000ULL : 0ULL);
+            pacing::burst_guard_plan_t guard_plan {};
+            {
+              std::lock_guard lg {session->video.burst_guard_mutex};
+              guard_plan = session->video.burst_guard.plan_pyrowave_frame(
+                pacing_frame_packets,
+                stream_kbps,
+                monitor.framerate,
+                payload_blocksize,
+                wire_bytes,
+                pyrowave_link_ceiling_bps,
+                packet_pop_timestamp
+              );
+            }
+            burst_guard_pace = pacing::packet_pace_t::at_rate(guard_plan.rate_bps, wire_bytes);
+            ratecontrol_packets_in_1ms = guard_plan.batch_packets;
+            default_burst_guard_active = true;
+            adaptive_rate_bps = guard_plan.rate_bps;
+          } else {
+            ratecontrol_packets_in_1ms = pyrowave::policy::pacing_packets_per_ms(
+              link_bps, stream_kbps, payload_blocksize, wire_bytes,
+              packet->data_size() + sizeof(frame_header), monitor.framerate, monitor.pyrowave_peer_pace_bps
+            );
+          }
           // Keep the adaptive rate intact. The cumulative deadline below takes
           // the slower of this rate and the exact operator bit-time ceiling.
           const auto reported_packets_per_ms = pacing_ceiling > 0 ?
             std::min(double(ratecontrol_packets_in_1ms), double(pacing_ceiling) / 8 / (blocksize + (session->video.cipher ? sizeof(video_packet_enc_prefix_t) : 0))) :
             double(ratecontrol_packets_in_1ms);
+          const double reported_mbps = default_burst_guard_active ?
+            double(adaptive_rate_bps) / 1'000'000.0 :
+            reported_packets_per_ms * wire_bytes * 8 / 1000.0;
           const std::pair pacing_source {link_bps, link_interface_id};
           // Route probes can alternate between a link speed and the fallback on
           // successive refreshes. Rate-limit changes without logging each probe.
@@ -2931,13 +2981,16 @@ namespace stream {
             wire_timeline_state.last_pacing_log = packet_pop_timestamp;
             BOOST_LOG(info) << "PyroWave pacing: "sv << session_local_address << " -> "sv << session->video.peer.address()
                             << " via "sv << wire_timeline_state.cached_link_alias << ", " << link_interface_kind << ' ' << link_interface_id
-                            << ", routed_link_bps "sv << link_bps << (link_bps ? "" : " (fallback: frame/bitrate demand)")
-                            << ", "sv << reported_packets_per_ms << " packets/ms at "sv << wire_bytes << " wire bytes ("sv
-                            << reported_packets_per_ms * wire_bytes * 8 / 1000 << " Mbps), payload "sv << payload_blocksize
+                            << ", routed_link_bps "sv << link_bps
+                            << (link_bps ? "" : (wire_timeline_state.cached_is_thunderbolt ? " (Thunderbolt/USB4 peer-to-peer)" : " (fallback: frame/bitrate demand)"))
+                            << ", "sv << reported_packets_per_ms
+                            << (default_burst_guard_active ? " packets/batch ("sv : " packets/ms at "sv)
+                            << wire_bytes << " wire bytes ("sv
+                            << reported_mbps << " Mbps), payload "sv << payload_blocksize
                             << " bytes, stream "sv << stream_kbps << " kbps at "sv << monitor.framerate << " fps, pace "sv
                             << (monitor.pyrowave_peer_pace_bps ?
                                   "client-calibrated " + std::to_string(monitor.pyrowave_peer_pace_bps / 1'000'000) + " Mbps" :
-                                  std::string("default 80% of link"))
+                                  (default_burst_guard_active ? std::string("adaptive sub-ms burst guard") : std::string("default 80% of link")))
                             << (pacing_ceiling > 0 ? ", operator UDP ceiling " + std::to_string(pacing_ceiling) + " kbps" : std::string {});
           }
         } else if (session->video.adaptive_pacing_enabled) {
@@ -3016,8 +3069,6 @@ namespace stream {
         // ordinary frames, USB tunnels, and loopback, while spacing oversized frames and
         // heavy IDR keyframes in sub-ms batches (16-24 packets) with loss/RTT-responsive
         // rate adaptation so Wi-Fi AP queues do not tail-drop recovery keyframes.
-        std::optional<pacing::packet_pace_t> burst_guard_pace;
-        bool default_burst_guard_active = false;
         if (!pyrowave_session &&
             !session->video.direct_usb &&
             !session->video.peer.address().is_loopback() &&
@@ -3118,9 +3169,11 @@ namespace stream {
 
         // PyroWave record framing: flag the shards that start with a record, where a
         // client that lost a record header resumes parsing.
-        const auto record_starts = critical_shards ?
-                                     pyrowave::policy::record_start_shards({packet->data(), packet->data_size()}, payload_blocksize) :
-                                     std::vector<bool> {};
+        if (critical_shards) {
+          pyrowave::policy::record_start_shards({packet->data(), packet->data_size()}, payload_blocksize, record_starts_scratch);
+        } else {
+          record_starts_scratch.clear();
+        }
         std::size_t block_first_shard = 0;
 
         // Send burst diagnostics for frame_burst_logger.
@@ -3149,7 +3202,7 @@ namespace stream {
             if (x == 0) {
               inspect->packet.flags |= FLAG_SOF;
             }
-            if (block_first_shard + x < record_starts.size() && record_starts[block_first_shard + x]) {
+            if (block_first_shard + x < record_starts_scratch.size() && record_starts_scratch[block_first_shard + x]) {
               inspect->packet.extraFlags |= pyrowave::protocol::EXTRA_FLAG_RECORD_START;
             }
             if (x == packets - 1) {
