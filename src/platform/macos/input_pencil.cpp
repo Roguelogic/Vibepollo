@@ -87,9 +87,9 @@ namespace platf {
       std::chrono::steady_clock::time_point last_update_time {};
     };
 
-    static constexpr double TOUCH_SLOP = 6.0;
+    static constexpr double TOUCH_SLOP = 3.5;
     static constexpr double PEN_SLOP = 8.0;
-    static constexpr std::chrono::milliseconds LONG_PRESS {350};
+    static constexpr std::chrono::milliseconds LONG_PRESS {280};
     static constexpr std::chrono::milliseconds PEN_DRAG_HOLD {300};
     static constexpr double MULTICLICK_DISTANCE = 8.0;
     static constexpr int POINTER_PEN = 1;     // NX_TABLET_POINTER_PEN
