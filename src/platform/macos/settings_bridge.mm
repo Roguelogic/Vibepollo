@@ -6,11 +6,12 @@
 
 #import <AppKit/AppKit.h>
 #import <CoreGraphics/CoreGraphics.h>
+#include <signal.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
-#include <csignal>
 #include <deque>
 #include <filesystem>
 #include <fstream>
@@ -1405,7 +1406,8 @@ extern "C" void vibepollo_register_macos_native_ui(void) {
 }
 
 - (void)quitHost {
-  std::raise(SIGINT);
+  // Send a process-directed SIGINT so main()'s DISPATCH_SOURCE_TYPE_SIGNAL handler fires on the main queue.
+  ::kill(::getpid(), SIGINT);
 }
 
 @end

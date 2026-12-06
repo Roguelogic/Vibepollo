@@ -9,12 +9,13 @@
  */
 // standard includes
 #include <atomic>
-#include <csignal>
 #include <string>
 #include <vector>
 
 // platform includes
 #import <Cocoa/Cocoa.h>
+#include <signal.h>
+#include <unistd.h>
 
 // lib includes
 #include <tray/src/tray.h>
@@ -103,8 +104,10 @@ namespace {
 
 // Quit requests from the system (logout, Activity Monitor, a permission prompt's "Quit & Reopen")
 // arrive as Apple Events. Route them through the SIGINT shutdown path instead of letting AppKit exit().
+// Use kill(getpid(), SIGINT) rather than raise(SIGINT): main() sets SIGINT to SIG_IGN and listens via
+// DISPATCH_SOURCE_TYPE_SIGNAL, which does not observe thread-directed raise() from the main run loop.
 - (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)sender {
-  std::raise(SIGINT);
+  ::kill(::getpid(), SIGINT);
   return NSTerminateCancel;
 }
 
